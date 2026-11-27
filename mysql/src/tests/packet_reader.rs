@@ -482,6 +482,31 @@ async fn actual_net_buffer_and_interrupted_retry_are_consumed_by_the_same_reader
     assert_eq!(*reads.lock().unwrap(), vec![1024, 1024]);
 }
 
+#[test]
+fn buffered_packet_bypasses_network_settings_and_timeout() {
+    use futures::FutureExt;
+
+    let mut reader = PacketReader::new(&b"\x01\0\0\0a\x01\0\0\x01b"[..]);
+    let (_, first) = reader
+        .next_async()
+        .now_or_never()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.as_ref(), b"a");
+    reader.set_network_settings(Some(std::sync::Arc::new(|| {
+        panic!("complete buffered packet must not reach the transport")
+    })));
+    let (sequence, second) = reader
+        .next_async_with_idle_timeout(Some(std::time::Duration::ZERO))
+        .now_or_never()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(sequence, 1);
+    assert_eq!(second.as_ref(), b"b");
+}
+
 #[tokio::test]
 async fn first_byte_idle_and_partial_packet_net_read_have_distinct_frontiers() {
     use tokio::io::AsyncWriteExt;

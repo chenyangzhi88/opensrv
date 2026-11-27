@@ -238,7 +238,9 @@ pub use crate::params::{
     BindError, BindErrorPhase, BoundParameters, CommandAllocation, CommandAllocationAdmission,
     CommandAllocationLease, ParamParser, ParamValue, ParsedBindings, RawParamValue,
 };
-pub use crate::resultset::{InitWriter, QueryResultWriter, RowWriter, StatementMetaWriter};
+pub use crate::resultset::{
+    InitWriter, QueryResultWriter, ResultsetMetadata, RowWriter, StatementMetaWriter,
+};
 pub use crate::value::{
     MySqlTextValue, ToMysqlValue, Value, ValueInner, decode::to_naive_datetime,
 };

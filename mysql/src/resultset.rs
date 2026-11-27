@@ -197,6 +197,31 @@ pub struct QueryResultWriter<'a, W> {
     last_end: Option<Finalizer>,
 }
 
+/// Reusable column count, definitions, and legacy EOF for an
+/// uncompressed resultset starting at classic sequence 1.
+pub struct ResultsetMetadata {
+    columns: Box<[Column]>,
+    _column_allocation: Option<crate::CommandAllocation>,
+    bytes: PacketBuilder,
+    length: usize,
+    next_sequence: u8,
+    capabilities: CapabilityFlags,
+    send_metadata: bool,
+}
+
+impl ResultsetMetadata {
+    pub fn matches(
+        &self,
+        columns: &[Column],
+        capabilities: CapabilityFlags,
+        send_metadata: bool,
+    ) -> bool {
+        self.capabilities == capabilities
+            && self.send_metadata == send_metadata
+            && self.columns.as_ref() == columns
+    }
+}
+
 impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
     /// The negotiated capabilities of this actual response owner.
     pub fn client_capabilities(&self) -> CapabilityFlags {
@@ -235,6 +260,102 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
                 final_status.insert(status);
                 writers::write_eof_packet(self.writer, final_status, warnings).await
             }
+        }
+    }
+
+    pub fn can_use_preencoded_metadata(&self) -> bool {
+        self.last_end.is_none() && self.writer.can_write_resultset_metadata()
+    }
+
+    /// Encode a small metadata prefix using the same writer as an ordinary
+    /// resultset. Larger prefixes remain on the normal packet-at-a-time path.
+    pub async fn encode_resultset_metadata(
+        &mut self,
+        columns: &[Column],
+        send_metadata: bool,
+    ) -> io::Result<Option<ResultsetMetadata>> {
+        const MAX_METADATA_BYTES: usize = 8 * 1024;
+        if columns.is_empty() || !self.can_use_preencoded_metadata() {
+            return Ok(None);
+        }
+
+        // Count and legacy EOF together fit in 23 bytes. Each definition
+        // has 21 fixed bytes and five identifiers with length-encoded prefixes.
+        let mut wire_bound = 23usize;
+        let mut column_bytes = std::mem::size_of_val(columns);
+        for column in columns {
+            let names = [
+                &column.database,
+                &column.table,
+                &column.org_table,
+                &column.column,
+                &column.org_column,
+            ];
+            let name_bytes = names
+                .iter()
+                .fold(0usize, |size, name| size.saturating_add(name.len()));
+            wire_bound = wire_bound
+                .saturating_add(21 + 5 * 9)
+                .saturating_add(name_bytes);
+            if wire_bound > MAX_METADATA_BYTES {
+                return Ok(None);
+            }
+            column_bytes = column_bytes.saturating_add(name_bytes);
+        }
+        let admission = self.writer.allocation_admission();
+        let column_allocation = admission
+            .as_ref()
+            .map(|admit| admit(column_bytes))
+            .transpose()?;
+        let mut bytes = PacketBuilder::with_admission(admission.clone());
+        bytes.resize_zeroed(wire_bound)?;
+        let mut output = io::Cursor::new(bytes.as_mut_slice());
+        let next_sequence = {
+            let mut writer = PacketWriter::new(&mut output);
+            writer.set_allocation_admission(admission);
+            writer.set_seq(1);
+            writers::column_definitions_with_metadata(
+                columns,
+                &mut writer,
+                self.client_capabilities,
+                send_metadata,
+            )
+            .await?;
+            writer.sequence()
+        };
+        let length = output.position() as usize;
+        Ok(Some(ResultsetMetadata {
+            columns: columns.into(),
+            _column_allocation: column_allocation,
+            bytes,
+            length,
+            next_sequence,
+            capabilities: self.client_capabilities,
+            send_metadata,
+        }))
+    }
+
+    /// Start with the encoded metadata and its corresponding row layout.
+    pub async fn start_with_preencoded_metadata<'columns>(
+        self,
+        metadata: &'columns ResultsetMetadata,
+    ) -> io::Result<RowWriter<'a, 'columns, W>> {
+        if self.can_use_preencoded_metadata() && self.client_capabilities == metadata.capabilities {
+            self.writer
+                .write_resultset_metadata(
+                    &metadata.bytes.as_slice()[..metadata.length],
+                    metadata.next_sequence,
+                )
+                .await?;
+            return Ok(RowWriter::new_without_definitions(
+                self,
+                Cow::Borrowed(&metadata.columns),
+            ));
+        }
+        if metadata.send_metadata {
+            self.start(&metadata.columns).await
+        } else {
+            self.start_without_metadata(&metadata.columns).await
         }
     }
 
@@ -438,7 +559,10 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
         columns: &'columns [Column],
     ) -> io::Result<RowWriter<'a, 'columns, W>> {
         self.finalize(true).await?;
-        RowWriter::new_without_definitions(self, columns).await
+        Ok(RowWriter::new_without_definitions(
+            self,
+            Cow::Borrowed(columns),
+        ))
     }
 }
 
@@ -476,39 +600,26 @@ where
         columns: Cow<'columns, [Column]>,
         send_metadata: bool,
     ) -> io::Result<RowWriter<'a, 'columns, W>> {
+        let mut rows = Self::new_without_definitions(result, columns);
+        rows.start(send_metadata).await?;
+        Ok(rows)
+    }
+
+    fn new_without_definitions(
+        result: QueryResultWriter<'a, W>,
+        columns: Cow<'columns, [Column]>,
+    ) -> Self {
         let bitmap_len = (columns.len() + 7 + 2) / 8;
-        let client_capabilities = result.client_capabilities;
         let data = PacketBuilder::with_admission(result.writer.allocation_admission());
-        let mut rw = RowWriter {
-            client_capabilities,
+        Self {
+            client_capabilities: result.client_capabilities,
             result: Some(result),
             columns,
             bitmap_len,
             data,
-
-            col: 0,
-
-            finished: false,
-        };
-        rw.start(send_metadata).await?;
-        Ok(rw)
-    }
-
-    async fn new_without_definitions(
-        result: QueryResultWriter<'a, W>,
-        columns: &'columns [Column],
-    ) -> io::Result<RowWriter<'a, 'columns, W>> {
-        let bitmap_len = (columns.len() + 7 + 2) / 8;
-        let data = PacketBuilder::with_admission(result.writer.allocation_admission());
-        Ok(RowWriter {
-            client_capabilities: result.client_capabilities,
-            result: Some(result),
-            columns: Cow::Borrowed(columns),
-            bitmap_len,
-            data,
             col: 0,
             finished: false,
-        })
+        }
     }
 
     #[inline]

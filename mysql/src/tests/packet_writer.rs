@@ -2,11 +2,11 @@ use crate::packet_writer::PacketWriter;
 use crate::{NetworkSettings, NetworkSettingsSnapshot};
 use std::io::{self, Write};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWrite};
+use tokio::io::AsyncWrite;
 
 #[tokio::test]
 async fn emitted_packet_owner_exposes_next_sequence_after_actual_wrapping_continuations() {
@@ -36,46 +36,71 @@ async fn emitted_packet_owner_exposes_next_sequence_after_actual_wrapping_contin
     assert_eq!(output[3], 255);
 }
 
-#[tokio::test]
-async fn writer_reads_current_connection_settings_and_fails_closed_after_owner_close() {
-    let closed = Arc::new(AtomicBool::new(false));
-    let buffer = Arc::new(AtomicU64::new(1024));
-    let settings: NetworkSettings = {
-        let closed = closed.clone();
-        let buffer = buffer.clone();
+#[test]
+fn ready_packets_reuse_capacity_and_need_no_timer_or_live_settings() {
+    use futures::FutureExt;
+
+    let ledger = Arc::new(Mutex::new((0, 8192, 0, false)));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut output = Vec::new();
+    let mut writer = PacketWriter::new(&mut output);
+    writer.set_allocation_admission(Some(packet_capacity_admission(&ledger)));
+    writer.set_network_settings(Some({
+        let reads = reads.clone();
         Arc::new(move || {
-            if closed.load(Ordering::Acquire) {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "closed owner",
-                ));
-            }
+            assert_eq!(reads.fetch_add(1, Ordering::Relaxed), 0);
             Ok(NetworkSettingsSnapshot {
-                buffer_length: buffer.load(Ordering::Acquire) as usize,
+                buffer_length: 1024,
                 read_timeout: Duration::from_secs(1),
                 write_timeout: Duration::from_secs(1),
                 retry_count: 1,
             })
         })
-    };
-    let (sink, mut source) = tokio::io::duplex(8192);
-    let mut writer = PacketWriter::new(sink);
-    writer.set_network_settings(Some(settings));
+    }));
+    writer.set_seq(254);
+    writer.end_packet().now_or_never().unwrap().unwrap();
     writer.write_all(b"first").unwrap();
-    writer.end_packet().await.unwrap();
-    let mut packet = [0; 9];
-    source.read_exact(&mut packet).await.unwrap();
-    assert_eq!(&packet, b"\x05\0\0\0first");
-    buffer.store(4096, Ordering::Release);
+    ledger.lock().unwrap().3 = true;
+    writer.end_packet().now_or_never().unwrap().unwrap();
+    assert_eq!(ledger.lock().unwrap().0, 1024);
+
     writer.write_all(b"second").unwrap();
-    // Same SET response uses the now-current NET view, not a startup timeout copy.
-    closed.store(true, Ordering::Release);
+    writer.end_packet().now_or_never().unwrap().unwrap();
+    writer.flush_all().now_or_never().unwrap().unwrap();
+    assert_eq!(writer.sequence(), 0);
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    drop(writer);
+    assert_eq!(ledger.lock().unwrap().0, 0);
+    assert_eq!(output.as_slice(), b"\x05\0\0\xfefirst\x06\0\0\xffsecond");
+}
+
+#[tokio::test]
+async fn pending_io_reads_current_network_settings_and_propagates_owner_close() {
+    let closed = Arc::new(AtomicBool::new(false));
+    let mut writer = PacketWriter::new(InterruptWriter {
+        interrupts: 0,
+        interrupt_after_bytes: 0,
+        bytes: Arc::new(Mutex::new(Vec::new())),
+        pending: true,
+    });
+    writer.set_network_settings(Some({
+        let closed = closed.clone();
+        Arc::new(move || {
+            if closed.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "closed owner"));
+            }
+            Ok(NetworkSettingsSnapshot {
+                buffer_length: 1024,
+                read_timeout: Duration::from_secs(1),
+                write_timeout: Duration::from_secs(1),
+                retry_count: 1,
+            })
+        })
+    }));
+    writer.write_all(b"first").unwrap();
+    closed.store(true, Ordering::Relaxed);
     assert_eq!(
         writer.end_packet().await.unwrap_err().kind(),
-        io::ErrorKind::ConnectionAborted
-    );
-    assert_eq!(
-        writer.write(b"later").unwrap_err().kind(),
         io::ErrorKind::ConnectionAborted
     );
     assert_eq!(
@@ -177,14 +202,13 @@ async fn actual_write_retries_only_interrupted_and_preserves_partial_packet_pref
     });
     writer.set_network_settings(Some(settings));
     writer.write_all(b"abc").unwrap();
-    assert_eq!(
-        writer.end_packet().await.unwrap_err().kind(),
-        io::ErrorKind::TimedOut
-    );
-    assert_eq!(
-        writer.flush_all().await.unwrap_err().kind(),
-        io::ErrorKind::TimedOut
-    );
+    for error in [
+        writer.end_packet().await.unwrap_err(),
+        writer.flush_all().await.unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "MySQL NET write timeout");
+    }
     assert!(bytes.lock().unwrap().is_empty());
 }
 
@@ -300,7 +324,8 @@ async fn real_packet_transport_failure_and_cancel_retire_all_inflight_buffer_per
             writer.enable_zstd_compression(3);
         }
         writer.write_all(&[0xff, 0, b'x']).unwrap();
-        assert_eq!(ledger.lock().unwrap().0, 4);
+        let raw_capacity = if compression == 0 { 8 } else { 4 };
+        assert_eq!(ledger.lock().unwrap().0, raw_capacity);
         {
             let future = writer.end_packet();
             futures::pin_mut!(future);
@@ -308,10 +333,12 @@ async fn real_packet_transport_failure_and_cancel_retire_all_inflight_buffer_per
                 futures::poll!(future.as_mut()).is_pending(),
                 "actual I/O is pending"
             );
-            assert!(
-                ledger.lock().unwrap().0 > 4,
-                "framing and encoded buffers are also admitted"
-            );
+            let admitted = ledger.lock().unwrap().0;
+            if compression == 0 {
+                assert_eq!(admitted, raw_capacity, "only the original buffer is live");
+            } else {
+                assert!(admitted > raw_capacity, "framing and encoded buffers are also admitted");
+            }
         }
         assert_eq!(
             ledger.lock().unwrap().0,
@@ -321,7 +348,7 @@ async fn real_packet_transport_failure_and_cancel_retire_all_inflight_buffer_per
         writer.write_all(b"next").unwrap();
         assert_eq!(
             ledger.lock().unwrap().0,
-            4,
+            raw_capacity,
             "same writer can own its next independent buffer"
         );
         drop(writer);
@@ -330,6 +357,7 @@ async fn real_packet_transport_failure_and_cancel_retire_all_inflight_buffer_per
     let ledger = Arc::new(Mutex::new((0, 64, 0, false)));
     let mut writer = PacketWriter::new(tokio::io::sink());
     writer.set_allocation_admission(Some(packet_capacity_admission(&ledger)));
+    writer.enable_compression();
     writer.write_all(b"raw").unwrap();
     ledger.lock().unwrap().3 = true;
     assert_eq!(
@@ -341,4 +369,131 @@ async fn real_packet_transport_failure_and_cancel_retire_all_inflight_buffer_per
         0,
         "framing refusal drops bytes before their grants"
     );
+}
+
+#[tokio::test]
+async fn large_plain_packet_releases_capacity_and_preserves_continuation_sequence() {
+    let payload = vec![7; crate::U24_MAX + 1];
+    let ledger = Arc::new(Mutex::new((0, 1 << 27, 0, false)));
+    let mut output = Vec::new();
+    let mut writer = PacketWriter::new(&mut output);
+    writer.set_allocation_admission(Some(packet_capacity_admission(&ledger)));
+    writer.set_seq(254);
+    writer.write_all(&payload).unwrap();
+    writer.end_packet().await.unwrap();
+    assert_eq!(ledger.lock().unwrap().0, 0);
+    assert_eq!(writer.sequence(), 0);
+    writer.write_all(b"next").unwrap();
+    writer.end_packet().await.unwrap();
+    drop(writer);
+
+    assert_eq!(&output[..4], &[0xff, 0xff, 0xff, 254]);
+    let tail = &output[4 + crate::U24_MAX..];
+    assert_eq!(tail, b"\x01\0\0\xff\x07\x04\0\0\0next");
+}
+
+#[tokio::test]
+async fn compressed_packets_preserve_classic_frames_and_outer_sequence() {
+    for zstd in [false, true] {
+        let payload = [b'x'; 4096];
+        let mut output = Vec::new();
+        let mut writer = PacketWriter::new(&mut output);
+        if zstd {
+            writer.enable_zstd_compression(3);
+        } else {
+            writer.enable_compression();
+        }
+        writer.set_seq(255);
+        writer.write_all(&payload).unwrap();
+        writer.end_packet().await.unwrap();
+        writer.write_all(b"end").unwrap();
+        writer.end_packet().await.unwrap();
+        assert_eq!(writer.compressed_sequence(), 2);
+        assert_eq!(writer.sequence(), 1);
+        drop(writer);
+        assert_ne!(&output[4..7], &[0, 0, 0], "first frame uses compression");
+        let mut reader = crate::packet_reader::PacketReader::new(output.as_slice());
+        if zstd {
+            reader.enable_zstd_compression();
+        } else {
+            reader.enable_compression();
+        }
+        for (seq, expected) in [(255, payload.as_slice()), (0, b"end".as_slice())] {
+            let (last, packet) = reader.next_async_in_exchange(seq).await.unwrap().unwrap();
+            assert_eq!(last, seq);
+            assert_eq!(packet.as_ref(), expected);
+        }
+        assert!(reader.next_async().await.unwrap().is_none());
+    }
+}
+
+#[test]
+fn ready_zero_write_preserves_the_network_error() {
+    use futures::FutureExt;
+
+    let mut output = [0u8; 0];
+    let mut writer = PacketWriter::new(io::Cursor::new(output.as_mut_slice()));
+    writer.write_all(b"x").unwrap();
+    let error = writer.end_packet().now_or_never().unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+    assert_eq!(error.to_string(), "MySQL NET write returned zero");
+}
+
+#[tokio::test]
+async fn preencoded_metadata_falls_back_after_sequence_one_and_under_compression() {
+    use crate::{CapabilityFlags, Column, ColumnFlags, ColumnType, QueryResultWriter};
+
+    let columns = [Column {
+        database: Vec::new(),
+        table: Vec::new(),
+        org_table: Vec::new(),
+        column: b"value".to_vec(),
+        org_column: Vec::new(),
+        collen: 1,
+        charset: None,
+        coltype: ColumnType::MYSQL_TYPE_VAR_STRING,
+        colflags: ColumnFlags::empty(),
+        decimals: None,
+    }];
+    let caps = CapabilityFlags::CLIENT_PROTOCOL_41;
+    let mut packets = PacketWriter::new(tokio::io::sink());
+    packets.set_seq(1);
+    let metadata = QueryResultWriter::new(&mut packets, false, caps)
+        .encode_resultset_metadata(&columns, true)
+        .await
+        .unwrap()
+        .unwrap();
+
+    for (sequence, compression) in [(1, 0), (7, 0), (1, 1), (1, 2)] {
+        let mut outputs = Vec::new();
+        for cached in [false, true] {
+            let mut output = Vec::new();
+            let mut packets = PacketWriter::new(&mut output);
+            packets.set_seq(sequence);
+            match compression {
+                1 => packets.enable_compression(),
+                2 => packets.enable_zstd_compression(3),
+                _ => {}
+            }
+            let writer = QueryResultWriter::new(&mut packets, false, caps);
+            assert_eq!(
+                writer.can_use_preencoded_metadata(),
+                sequence == 1 && compression == 0
+            );
+            let mut rows = if cached {
+                writer
+                    .start_with_preencoded_metadata(&metadata)
+                    .await
+                    .unwrap()
+            } else {
+                writer.start(&columns).await.unwrap()
+            };
+            rows.write_row(["x"]).await.unwrap();
+            rows.finish().await.unwrap();
+            assert_eq!(packets.sequence(), sequence + 5);
+            drop(packets);
+            outputs.push(output);
+        }
+        assert_eq!(outputs[0], outputs[1]);
+    }
 }

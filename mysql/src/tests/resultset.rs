@@ -71,6 +71,7 @@ struct ProgressState {
     flush_error: Option<std::io::ErrorKind>,
     write_error: Option<std::io::ErrorKind>,
     write_limit: Option<usize>,
+    write_pending_once: bool,
 }
 
 struct ProgressWriter(std::sync::Arc<std::sync::Mutex<ProgressState>>);
@@ -84,6 +85,10 @@ impl tokio::io::AsyncWrite for ProgressWriter {
         let mut state = self.0.lock().unwrap();
         if let Some(kind) = state.write_error {
             return std::task::Poll::Ready(Err(kind.into()));
+        }
+        if std::mem::take(&mut state.write_pending_once) {
+            context.waker().wake_by_ref();
+            return std::task::Poll::Pending;
         }
         let length = state.write_limit.unwrap_or(bytes.len()).min(bytes.len());
         if length == 0 {
@@ -978,7 +983,7 @@ async fn binary_row_clear_retains_its_original_capacity_and_drop_releases_raw_by
     rows.end_row().await.unwrap();
     let retained = *used.lock().unwrap();
     assert!(retained > 0, "the physical row capacity survives clear");
-    rows.write_col(&b"\xff\0x"[..]).unwrap();
+    rows.write_col(&[b'x'; 32][..]).unwrap();
     denied.store(true, std::sync::atomic::Ordering::Release);
     assert_eq!(
         rows.end_row().await.unwrap_err().kind(),
@@ -1134,6 +1139,7 @@ async fn binary_rows_read_live_network_settings_after_the_synchronous_row_borrow
                 assert!(reads.lock().unwrap().is_empty());
                 *loan = 128;
             }
+            state.lock().unwrap().write_pending_once = true;
             rows.end_row().await.unwrap();
             assert!(!reads.lock().unwrap().is_empty());
             assert!(reads.lock().unwrap().iter().all(|value| *value == 128),
@@ -1146,6 +1152,7 @@ async fn binary_rows_read_live_network_settings_after_the_synchronous_row_borrow
                 assert!(reads.lock().unwrap().is_empty());
                 *loan = 256;
             }
+            state.lock().unwrap().write_pending_once = true;
             rows.end_row().await.unwrap();
             assert!(!reads.lock().unwrap().is_empty());
             assert!(reads.lock().unwrap().iter().all(|value| *value == 256));
