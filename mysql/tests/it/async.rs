@@ -19,7 +19,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use futures::{FutureExt, StreamExt};
 use mysql_async::Opts;
 use mysql_async::prelude::*;
@@ -138,7 +137,6 @@ struct TestingShim<Q, P, E> {
     on_e: E,
 }
 
-#[async_trait]
 impl<Q, P, E> AsyncMysqlShim<BufWriter<OwnedWriteHalf>> for TestingShim<Q, P, E>
 where
     for<'s> Q: 'static
@@ -369,7 +367,6 @@ struct InitCountingShim {
     names: Arc<Mutex<Vec<AuthenticationName>>>,
 }
 
-#[async_trait]
 impl AsyncMysqlShim<BufWriter<OwnedWriteHalf>> for InitCountingShim {
     type Error = io::Error;
     async fn auth_plugin_for_username(
@@ -537,7 +534,6 @@ struct LocalInfileShim {
     data: Arc<Mutex<Vec<u8>>>,
 }
 
-#[async_trait]
 impl AsyncMysqlShim<BufWriter<OwnedWriteHalf>> for LocalInfileShim {
     type Error = io::Error;
 

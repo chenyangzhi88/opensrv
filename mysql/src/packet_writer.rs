@@ -30,6 +30,9 @@ use tokio::io::AsyncWrite;
 /// - behaves like a async writer, while writing data to the output stream
 pub struct PacketWriter<W> {
     packet_builder: PacketBuilder,
+    // Complete wire packets occupy this prefix. The active packet follows it.
+    ready_len: usize,
+    buffer_responses: bool,
     output_stream: W,
     compression: CompressionAlgorithm,
     zstd_level: i32,
@@ -44,7 +47,7 @@ impl<W> Write for PacketWriter<W> {
             return Ok(0);
         }
 
-        if self.packet_builder.is_empty() {
+        if self.packet_builder.buffer.len() == self.ready_len {
             let header_len = self.header_len();
             let builder = &mut self.packet_builder;
             let required = buf.len().checked_add(header_len).ok_or_else(|| {
@@ -81,6 +84,8 @@ impl<W> PacketWriter<W> {
     pub fn new(output_stream: W) -> Self {
         Self {
             packet_builder: PacketBuilder::new(),
+            ready_len: 0,
+            buffer_responses: false,
             output_stream,
             compression: CompressionAlgorithm::None,
             zstd_level: 3,
@@ -97,10 +102,14 @@ impl<W> PacketWriter<W> {
     }
 
     pub(crate) fn start_zeroed_packet(&mut self, payload_len: usize) -> io::Result<()> {
-        debug_assert!(self.packet_builder.is_empty());
-        let length = self.header_len().checked_add(payload_len).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::OutOfMemory, "MySQL packet capacity overflow")
-        })?;
+        debug_assert_eq!(self.packet_builder.buffer.len(), self.ready_len);
+        let length = self
+            .ready_len
+            .checked_add(self.header_len())
+            .and_then(|length| length.checked_add(payload_len))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::OutOfMemory, "MySQL packet capacity overflow")
+            })?;
         // Row encoding may hold a synchronous data loan. This operation only
         // admits and initializes the buffer. Live NET settings belong to I/O.
         self.packet_builder.resize_zeroed(length)
@@ -111,12 +120,18 @@ impl<W> PacketWriter<W> {
     }
 
     pub(crate) fn packet_payload_mut(&mut self) -> &mut [u8] {
-        let header_len = self.header_len();
-        &mut self.packet_builder.buffer[header_len..]
+        let offset = self.ready_len + self.header_len();
+        &mut self.packet_builder.buffer[offset..]
     }
 
     pub(crate) fn truncate_packet(&mut self, buffer_len: usize) {
-        self.packet_builder.buffer.truncate(buffer_len);
+        self.packet_builder
+            .buffer
+            .truncate(buffer_len.max(self.ready_len));
+    }
+
+    pub(crate) fn set_buffer_responses(&mut self, buffer_responses: bool) {
+        self.buffer_responses = buffer_responses;
     }
 
     pub(crate) fn set_network_settings(&mut self, settings: Option<crate::NetworkSettings>) {
@@ -127,6 +142,7 @@ impl<W> PacketWriter<W> {
         admission: Option<crate::CommandAllocationAdmission>,
     ) {
         drop(self.packet_builder.take_buffer());
+        self.ready_len = 0;
         self.packet_builder.admission = admission;
     }
 
@@ -166,6 +182,7 @@ impl<W> PacketWriter<W> {
 
 const PACKET_HEADER_SIZE: usize = 4;
 const MAX_RETAINED_PACKET_CAPACITY: usize = 64 * 1024;
+const RESPONSE_BUFFER_LIMIT: usize = 8 * 1024;
 
 impl<W: AsyncWrite + Unpin> PacketWriter<W> {
     async fn write_network(&mut self, mut bytes: &[u8]) -> io::Result<()> {
@@ -188,7 +205,7 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
     pub(crate) fn can_write_resultset_metadata(&self) -> bool {
         self.sequence() == 1
             && self.compression == CompressionAlgorithm::None
-            && self.packet_builder.is_empty()
+            && self.packet_builder.buffer.len() == self.ready_len
     }
 
     pub(crate) async fn write_resultset_metadata(
@@ -198,35 +215,76 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
     ) -> io::Result<()> {
         debug_assert!(self.can_write_resultset_metadata());
         self.set_seq(next_sequence);
+        self.write_completed(&[], bytes).await
+    }
+
+    async fn write_completed(&mut self, header: &[u8], bytes: &[u8]) -> io::Result<()> {
+        let length = header.len() + bytes.len();
+        if self.buffer_responses && length < RESPONSE_BUFFER_LIMIT {
+            debug_assert_eq!(self.packet_builder.buffer.len(), self.ready_len);
+            self.packet_builder.reserve(length)?;
+            self.packet_builder.buffer.extend_from_slice(header);
+            self.packet_builder.buffer.extend_from_slice(bytes);
+            self.ready_len += length;
+            if self.ready_len >= RESPONSE_BUFFER_LIMIT {
+                self.flush_completed().await?;
+            }
+            return Ok(());
+        }
+        self.flush_completed().await?;
+        self.write_network(header).await?;
         self.write_network(bytes).await
     }
 
-    /// Build packet(s) and write them to the output stream
+    async fn flush_completed(&mut self) -> io::Result<()> {
+        let length = std::mem::take(&mut self.ready_len);
+        if length == 0 {
+            return Ok(());
+        }
+        let mut packet = self.packet_builder.take_buffer();
+        self.write_network(&packet.buffer[..length]).await?;
+        if packet.buffer.len() == length {
+            packet.clear();
+        } else {
+            // A caller can flush completed packets while assembling another.
+            let remaining = packet.buffer.len() - length;
+            packet.buffer.copy_within(length.., 0);
+            packet.buffer.truncate(remaining);
+        }
+        if !packet.is_empty() || packet.buffer.capacity() <= MAX_RETAINED_PACKET_CAPACITY {
+            self.packet_builder.restore_buffer(packet);
+        }
+        Ok(())
+    }
+
+    /// Finish the active packet. Buffered transports send complete packets at flush.
     pub async fn end_packet(&mut self) -> io::Result<()> {
-        if self.packet_builder.is_empty() {
+        let offset = self.ready_len;
+        let packet_len = self.packet_builder.buffer.len();
+        if packet_len == offset {
             return Ok(());
         }
 
-        // The in-flight buffer owns its grant across the await. Errors and
-        // cancellation retire it. Successful small writes return it for reuse.
-        let mut packet = self.packet_builder.take_buffer();
         if self.compression == CompressionAlgorithm::None {
-            let payload_len = packet.buffer.len() - PACKET_HEADER_SIZE;
+            let payload_start = offset + PACKET_HEADER_SIZE;
+            let payload_len = packet_len - payload_start;
             let sequence = self.sequence();
             if payload_len < U24_MAX {
                 let header = classic_header(payload_len, sequence);
-                packet.buffer[..PACKET_HEADER_SIZE].copy_from_slice(&header);
+                self.packet_builder.buffer[offset..payload_start].copy_from_slice(&header);
                 self.packet_builder.increase_seq();
-                self.write_network(packet.as_slice()).await?;
-                if packet.buffer.capacity() <= MAX_RETAINED_PACKET_CAPACITY {
-                    packet.clear();
-                    self.packet_builder.restore_buffer(packet);
+                self.ready_len = packet_len;
+                if !self.buffer_responses || self.ready_len >= RESPONSE_BUFFER_LIMIT {
+                    self.flush_completed().await?;
                 }
                 return Ok(());
             }
 
-            let payload = &packet.as_slice()[PACKET_HEADER_SIZE..];
+            let packet = self.packet_builder.take_buffer();
+            self.ready_len = 0;
+            let payload = &packet.as_slice()[payload_start..];
             self.set_seq(sequence.wrapping_add(classic_packet_count(payload_len) as u8));
+            self.write_network(&packet.as_slice()[..offset]).await?;
             for (index, chunk) in classic_packet_chunks(payload).enumerate() {
                 let header = classic_header(chunk.len(), sequence.wrapping_add(index as u8));
                 self.write_network(&header).await?;
@@ -237,8 +295,21 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
 
         // Compression wraps the classic stream, including continuation headers
         // and the zero-length terminator at an exact U24_MAX boundary.
+        let mut packet = self.packet_builder.take_buffer();
+        self.ready_len = 0;
         let mut plain = PacketBuilder::with_admission(self.allocation_admission());
-        append_classic_packets(&mut plain, packet.as_slice(), &mut self.packet_builder)?;
+        append_classic_packets(
+            &mut plain,
+            &packet.as_slice()[offset..],
+            &mut self.packet_builder,
+        )?;
+        if self.buffer_responses && packet.buffer.capacity() <= MAX_RETAINED_PACKET_CAPACITY {
+            packet.buffer.truncate(offset);
+            self.packet_builder.restore_buffer(packet);
+            self.ready_len = offset;
+        } else {
+            self.write_network(&packet.as_slice()[..offset]).await?;
+        }
 
         for chunk in plain.as_slice().chunks(U24_MAX) {
             let compressed = match self.compression {
@@ -270,13 +341,13 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
             header[3] = self.compressed_seq;
             LittleEndian::write_u24(&mut header[4..], uncompressed_len as u32);
             self.compressed_seq = self.compressed_seq.wrapping_add(1);
-            self.write_network(&header).await?;
-            self.write_network(payload).await?;
+            self.write_completed(&header, payload).await?;
         }
         Ok(())
     }
 
     pub async fn flush_all(&mut self) -> io::Result<()> {
+        self.flush_completed().await?;
         poll_network_write(self.network_settings.as_ref(), |cx| {
             Pin::new(&mut self.output_stream).poll_flush(cx)
         })

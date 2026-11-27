@@ -526,6 +526,9 @@ fn admit(
     admission: &Option<CommandAllocationAdmission>,
     bytes: usize,
 ) -> Result<Option<CommandAllocation>, BindError> {
+    if bytes == 0 {
+        return Ok(None);
+    }
     admission
         .as_ref()
         .map(|admit| {

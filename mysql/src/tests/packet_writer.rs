@@ -394,10 +394,11 @@ async fn large_plain_packet_releases_capacity_and_preserves_continuation_sequenc
 
 #[tokio::test]
 async fn compressed_packets_preserve_classic_frames_and_outer_sequence() {
-    for zstd in [false, true] {
+    for (zstd, buffered) in [(false, false), (true, false), (false, true), (true, true)] {
         let payload = [b'x'; 4096];
         let mut output = Vec::new();
         let mut writer = PacketWriter::new(&mut output);
+        writer.set_buffer_responses(buffered);
         if zstd {
             writer.enable_zstd_compression(3);
         } else {
@@ -410,6 +411,7 @@ async fn compressed_packets_preserve_classic_frames_and_outer_sequence() {
         writer.end_packet().await.unwrap();
         assert_eq!(writer.compressed_sequence(), 2);
         assert_eq!(writer.sequence(), 1);
+        writer.flush_all().await.unwrap();
         drop(writer);
         assert_ne!(&output[4..7], &[0, 0, 0], "first frame uses compression");
         let mut reader = crate::packet_reader::PacketReader::new(output.as_slice());
@@ -425,6 +427,38 @@ async fn compressed_packets_preserve_classic_frames_and_outer_sequence() {
         }
         assert!(reader.next_async().await.unwrap().is_none());
     }
+}
+
+#[tokio::test]
+async fn buffered_flush_keeps_the_active_packet_and_preserves_completed_sequences() {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let mut writer = PacketWriter::new(InterruptWriter {
+        interrupts: 0,
+        interrupt_after_bytes: 0,
+        bytes: written.clone(),
+        pending: false,
+    });
+    writer.set_buffer_responses(true);
+    writer.set_seq(255);
+    for payload in [b"one", b"two"] {
+        writer.write_all(payload).unwrap();
+        writer.end_packet().await.unwrap();
+    }
+    assert!(written.lock().unwrap().is_empty());
+
+    writer.write_all(b"three").unwrap();
+    writer.flush_all().await.unwrap();
+    assert_eq!(
+        written.lock().unwrap().as_slice(),
+        b"\x03\0\0\xffone\x03\0\0\0two"
+    );
+
+    writer.end_packet().await.unwrap();
+    writer.flush_all().await.unwrap();
+    assert_eq!(
+        written.lock().unwrap().as_slice(),
+        b"\x03\0\0\xffone\x03\0\0\0two\x05\0\0\x01three",
+    );
 }
 
 #[test]

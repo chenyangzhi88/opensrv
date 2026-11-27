@@ -5,7 +5,6 @@ use super::super::{
 use crate::CapabilityFlags;
 use crate::packet_reader::PacketReader;
 use crate::packet_writer::PacketWriter;
-use async_trait::async_trait;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -320,7 +319,6 @@ struct AuthShim {
     charsets: Arc<Mutex<Vec<CharsetObservation>>>,
 }
 
-#[async_trait]
 impl<W: tokio::io::AsyncWrite + Unpin + Send> AsyncMysqlShim<W> for AuthShim {
     type Error = io::Error;
 

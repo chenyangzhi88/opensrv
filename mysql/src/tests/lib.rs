@@ -6,7 +6,6 @@ use crate::{
     QueryResultWriter, StatementMetaWriter, StatisticsSnapshot, StatisticsWriter, ValueInner,
     query_attribute_capabilities,
 };
-use async_trait::async_trait;
 use std::io;
 use std::sync::{
     Arc, Mutex,
@@ -724,7 +723,6 @@ impl FrontierShim {
         }
     }
 }
-#[async_trait]
 impl<W: AsyncWrite + Unpin + Send> AsyncMysqlShim<W> for FrontierShim {
     type Error = io::Error;
     fn client_collation_error(
@@ -953,12 +951,13 @@ impl<W: AsyncWrite + Unpin + Send> AsyncMysqlShim<W> for FrontierShim {
         }
         Ok(())
     }
-    fn connection_shutdown(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
-        match self.after_query_shutdown.clone() {
-            Some(shutdown) => Box::pin(async move { shutdown.notified().await }),
-            None => Box::pin(std::future::pending()),
+    fn connection_shutdown(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let shutdown = self.after_query_shutdown.clone();
+        async move {
+            match shutdown {
+                Some(shutdown) => shutdown.notified().await,
+                None => std::future::pending().await,
+            }
         }
     }
     async fn command_admission_error(
@@ -3623,7 +3622,6 @@ impl Default for Shim {
         }
     }
 }
-#[async_trait]
 impl<W: AsyncWrite + Unpin + Send> AsyncMysqlShim<W> for Shim {
     type Error = io::Error;
     async fn on_command_begin(&mut self, opcode: u8) -> io::Result<()> {
@@ -4137,7 +4135,6 @@ async fn nonnegotiated_query_bytes_are_never_interpreted_as_attribute_headers() 
 }
 
 struct DefaultConsumer;
-#[async_trait]
 impl<W: AsyncWrite + Unpin + Send> AsyncMysqlShim<W> for DefaultConsumer {
     type Error = io::Error;
     fn query_attributes_admission(&self) -> Option<CommandAllocationAdmission> {

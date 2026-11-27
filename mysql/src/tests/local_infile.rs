@@ -2,7 +2,6 @@ use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use async_trait::async_trait;
 use mysql_common::constants::CapabilityFlags;
 use tokio::io::AsyncWrite;
 
@@ -32,7 +31,6 @@ struct LocalInfileShim {
     filename: Option<Vec<u8>>,
 }
 
-#[async_trait]
 impl<W: AsyncWrite + Unpin + Send> AsyncMysqlShim<W> for LocalInfileShim {
     type Error = io::Error;
 

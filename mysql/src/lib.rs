@@ -28,7 +28,6 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::io::Write;
-use std::pin::Pin;
 
 /// A read-only relation to the actual connection's validated NET variables.
 /// Implementations must fail when the connection owner has gone away.
@@ -149,7 +148,6 @@ impl TlsSessionInfo {
     };
 }
 
-use async_trait::async_trait;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 #[cfg(feature = "tls")]
@@ -306,9 +304,8 @@ where
     }
 }
 
-#[async_trait]
-/// Implementors of this async-trait can be used to drive a MySQL-compatible database backend.
-pub trait AsyncMysqlShim<W: Send> {
+/// MySQL-compatible backend with statically dispatched, Send command futures.
+pub trait AsyncMysqlShim<W: Send>: Send + Sync {
     /// The error type produced by operations on this shim.
     ///
     /// Must implement `From<io::Error>` so that transport-level errors can be lifted.
@@ -320,8 +317,10 @@ pub trait AsyncMysqlShim<W: Send> {
     /// A backend condition is written verbatim and flushed before closing the
     /// connection. Operational failures retain `Self::Error`. The default
     /// leaves external shims unchanged and supplies no quota or identity fact.
-    async fn before_command_read(&mut self) -> Result<Option<(u16, [u8; 5], String)>, Self::Error> {
-        Ok(None)
+    fn before_command_read(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<(u16, [u8; 5], String)>, Self::Error>> + Send {
+        async move { Ok(None) }
     }
 
     /// Observe the actual decoded Classic opcode, before handler lookup.
@@ -335,8 +334,11 @@ pub trait AsyncMysqlShim<W: Send> {
     /// malformed packet fields never acquire a command query ordinal.
     /// Implementations reuse this occurrence in SQL/PS callbacks rather than
     /// issuing another ID or retaining a second statement owner.
-    async fn on_command_begin(&mut self, _opcode: u8) -> Result<(), Self::Error> {
-        Ok(())
+    fn on_command_begin(
+        &mut self,
+        _opcode: u8,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async move { Ok(()) }
     }
 
     /// Finishes a decoded command without an existing query-finished callback.
@@ -358,11 +360,11 @@ pub trait AsyncMysqlShim<W: Send> {
     /// The default preserves external shim behavior. It supplies no principal,
     /// password-expiration fact or privilege proof; a backend requiring those
     /// facts must provide them from its own authenticated session owner.
-    async fn command_admission_error(
+    fn command_admission_error(
         &mut self,
         _opcode: u8,
-    ) -> Result<Option<(ErrorKind, String)>, Self::Error> {
-        Ok(None)
+    ) -> impl Future<Output = Result<Option<(ErrorKind, String)>, Self::Error>> + Send {
+        async move { Ok(None) }
     }
 
     /// Server version
@@ -399,22 +401,24 @@ pub trait AsyncMysqlShim<W: Send> {
     /// `initial_handshake` is true only for HandshakeResponse, false for
     /// COM_CHANGE_USER. A backend uses this actual phase for native name
     /// conversion; it is not credential or privilege evidence.
-    async fn auth_plugin_for_username(
+    fn auth_plugin_for_username(
         &self,
         _user: &[u8],
         _character_set: u16,
         _initial_handshake: bool,
-    ) -> Result<(&'static str, Option<&'static [u8]>), Self::Error> {
-        Ok((MYSQL_NATIVE_PASSWORD, None))
+    ) -> impl Future<Output = Result<(&'static str, Option<&'static [u8]>), Self::Error>> + Send
+    {
+        async move { Ok((MYSQL_NATIVE_PASSWORD, None)) }
     }
 
     /// Advance only after the backend's current factor was actually accepted.
     /// None preserves the original one-factor path; a returned empty plugin
     /// is an installed server-only method which must fail without a challenge.
-    async fn next_authentication_factor(
+    fn next_authentication_factor(
         &self,
-    ) -> Result<Option<(&'static str, &'static [u8])>, Self::Error> {
-        Ok(None)
+    ) -> impl Future<Output = Result<Option<(&'static str, &'static [u8])>, Self::Error>> + Send
+    {
+        async move { Ok(None) }
     }
 
     /// Default salt(scramble) for auth plugin
@@ -432,7 +436,7 @@ pub trait AsyncMysqlShim<W: Send> {
 
     /// Authenticates with the same raw name, charset and phase used to select
     /// the plugin. The backend, not this transport, owns the canonical name.
-    async fn authenticate(
+    fn authenticate(
         &self,
         _auth_plugin: &str,
         _username: &[u8],
@@ -440,8 +444,8 @@ pub trait AsyncMysqlShim<W: Send> {
         _initial_handshake: bool,
         _salt: &[u8],
         _auth_data: &[u8],
-    ) -> bool {
-        true
+    ) -> impl Future<Output = bool> + Send {
+        async move { true }
     }
 
     /// Formats the handshake authentication failure exposed to clients.
@@ -479,56 +483,56 @@ pub trait AsyncMysqlShim<W: Send> {
 
     /// Optional caching_sha2_password exchange. Returning `None` keeps the one-packet
     /// authentication path used by mysql_native_password.
-    async fn caching_sha2_password_auth(
+    fn caching_sha2_password_auth(
         &self,
         _username: &[u8],
         _character_set: u16,
         _initial_handshake: bool,
         _salt: &[u8],
         _initial_response: &[u8],
-    ) -> Option<CachingSha2PasswordAuth> {
-        None
+    ) -> impl Future<Output = Option<CachingSha2PasswordAuth>> + Send {
+        async move { None }
     }
 
     /// Supplies the RSA key pair used by sha256_password on an unencrypted
     /// connection. The same container is used because both plugins use OAEP
     /// with the handshake scramble; sha256_password has no fast-auth phase.
-    async fn sha256_password_auth(
+    fn sha256_password_auth(
         &self,
         _username: &[u8],
         _character_set: u16,
         _initial_handshake: bool,
         _salt: &[u8],
         _initial_response: &[u8],
-    ) -> Option<CachingSha2PasswordAuth> {
-        None
+    ) -> impl Future<Output = Option<CachingSha2PasswordAuth>> + Send {
+        async move { None }
     }
 
     /// Verifies the cleartext candidate produced by caching_sha2_password full
     /// authentication. The protocol layer decrypts the transient candidate but
     /// never receives durable verifier material from the backend.
-    async fn authenticate_cleartext(
+    fn authenticate_cleartext(
         &self,
         _auth_plugin: &str,
         _username: &[u8],
         _character_set: u16,
         _initial_handshake: bool,
         _candidate: &[u8],
-    ) -> bool {
-        false
+    ) -> impl Future<Output = bool> + Send {
+        async move { false }
     }
 
     /// Records the final result of one credential proof before the protocol
     /// sends its OK or ERR packet. A backend may downgrade a successful proof
     /// for account policy, but a failed proof can never be upgraded.
-    async fn on_authentication_result(
+    fn on_authentication_result(
         &mut self,
         _username: &[u8],
         _character_set: u16,
         _initial_handshake: bool,
         authenticated: bool,
-    ) -> bool {
-        authenticated
+    ) -> impl Future<Output = bool> + Send {
+        async move { authenticated }
     }
 
     /// Supplies read-only facts from the server-side TLS session. Peer
@@ -577,6 +581,12 @@ pub trait AsyncMysqlShim<W: Send> {
     /// This does not negotiate or authorize query attributes.
     fn result_allocation_admission(&self) -> Option<CommandAllocationAdmission> {
         None
+    }
+
+    /// Coalesce complete packets in the protocol buffer until the next flush.
+    /// This is intended for unbuffered transport writers.
+    fn buffer_responses(&self) -> bool {
+        false
     }
 
     /// Called after the client handshake has been parsed and before authentication completes.
@@ -639,21 +649,23 @@ pub trait AsyncMysqlShim<W: Send> {
     /// credentials have been verified but before the handshake OK packet is
     /// sent. Returning an error keeps connection limits and maintenance gates
     /// observable as ordinary MySQL handshake errors.
-    async fn authenticated_user_admission_error(
+    fn authenticated_user_admission_error(
         &mut self,
         _username: &[u8],
         _character_set: u16,
         _initial_handshake: bool,
         _defer_identity_publication: bool,
-    ) -> Option<(ErrorKind, String)> {
-        None
+    ) -> impl Future<Output = Option<(ErrorKind, String)>> + Send {
+        async move { None }
     }
 
     /// Lets the backend reject COM_STATISTICS for session-level gates such as
     /// mandatory password replacement. `None` preserves the ordinary status
     /// response.
-    async fn statistics_command_error(&mut self) -> Option<(ErrorKind, String)> {
-        None
+    fn statistics_command_error(
+        &mut self,
+    ) -> impl Future<Output = Option<(ErrorKind, String)>> + Send {
+        async move { None }
     }
 
     /// Handles COM_STATISTICS after the authenticated command gate.
@@ -662,20 +674,22 @@ pub trait AsyncMysqlShim<W: Send> {
     /// command owners. The default refuses missing producers rather than
     /// synthesizing connection uptime or session counters. The writer emits
     /// one text or ERR packet, never a result set, OK or EOF.
-    async fn on_statistics<'a>(
+    fn on_statistics<'a>(
         &'a mut self,
         writer: StatisticsWriter<'a, W>,
-    ) -> Result<(), Self::Error>
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send
     where
         W: AsyncWrite + Unpin,
     {
-        writer
-            .error(
-                ErrorKind::ER_NOT_SUPPORTED_YET,
-                b"COM_STATISTICS global producers are not installed",
-            )
-            .await
-            .map_err(Self::Error::from)
+        async move {
+            writer
+                .error(
+                    ErrorKind::ER_NOT_SUPPORTED_YET,
+                    b"COM_STATISTICS global producers are not installed",
+                )
+                .await
+                .map_err(Self::Error::from)
+        }
     }
 
     /// Called when the client issues a request to prepare `query` for later execution.
@@ -683,197 +697,210 @@ pub trait AsyncMysqlShim<W: Send> {
     /// The provided [`StatementMetaWriter`](struct.StatementMetaWriter.html) should be used to
     /// notify the client of the statement id assigned to the prepared statement, as well as to
     /// give metadata about the types of parameters and returned columns.
-    async fn on_prepare<'a>(
+    fn on_prepare<'a>(
         &'a mut self,
         query: &'a [u8],
         info: StatementMetaWriter<'a, W>,
-    ) -> Result<(), Self::Error>;
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Called when the client executes a previously prepared statement.
     ///
     /// Any parameters included with the client's command is given in `params`.
     /// A response to the query should be given using the provided
     /// [`QueryResultWriter`](struct.QueryResultWriter.html).
-    async fn on_execute<'a>(
+    fn on_execute<'a>(
         &'a mut self,
         id: u32,
         params: ParamParser<'a>,
         results: QueryResultWriter<'a, W>,
-    ) -> Result<(), Self::Error>;
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// Called when COM_STMT_RESET clears long data and cursor state. Native
     /// source parameter types remain available for a later reuse execution.
-    async fn on_reset_statement(&mut self, _stmt: u32) -> Result<(), Self::Error> {
-        Ok(())
+    fn on_reset_statement(
+        &mut self,
+        _stmt: u32,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async move { Ok(()) }
     }
 
     /// Called for a cursor execute. Backends that support cursors should retain the result and
     /// reply with SERVER_STATUS_CURSOR_EXISTS instead of sending all rows immediately.
-    async fn on_execute_cursor<'a>(
+    fn on_execute_cursor<'a>(
         &'a mut self,
         id: u32,
         params: ParamParser<'a>,
         results: QueryResultWriter<'a, W>,
-    ) -> Result<(), Self::Error> {
-        self.on_execute(id, params, results).await
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async move { self.on_execute(id, params, results).await }
     }
 
     /// A negotiated packet with its complete ordered raw bindings. There is
     /// no default that discards attributes or turns them into placeholders.
-    async fn on_execute_bindings<'a>(
+    fn on_execute_bindings<'a>(
         &'a mut self,
         _id: u32,
         _bindings: ParsedBindings<'a>,
         results: QueryResultWriter<'a, W>,
-    ) -> Result<(), Self::Error>
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send
     where
         W: AsyncWrite + Unpin,
     {
-        results
-            .error(
-                ErrorKind::ER_NOT_SUPPORTED_YET,
-                b"negotiated query bindings require an installed command consumer",
-            )
-            .await
-            .map_err(Self::Error::from)
+        async move {
+            results
+                .error(
+                    ErrorKind::ER_NOT_SUPPORTED_YET,
+                    b"negotiated query bindings require an installed command consumer",
+                )
+                .await
+                .map_err(Self::Error::from)
+        }
     }
 
     /// Called by COM_STMT_FETCH for an open read-only cursor.
-    async fn on_fetch<'a>(
+    fn on_fetch<'a>(
         &'a mut self,
         _stmt: u32,
         _rows: u32,
         results: QueryResultWriter<'a, W>,
-    ) -> Result<(), Self::Error>
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send
     where
         W: AsyncWrite + Unpin,
     {
-        results
-            .error(
-                ErrorKind::ER_STMT_HAS_NO_OPEN_CURSOR,
-                b"statement has no open cursor",
-            )
-            .await
-            .map_err(Self::Error::from)
+        async move {
+            results
+                .error(
+                    ErrorKind::ER_STMT_HAS_NO_OPEN_CURSOR,
+                    b"statement has no open cursor",
+                )
+                .await
+                .map_err(Self::Error::from)
+        }
     }
 
     /// Called by COM_RESET_CONNECTION after protocol-owned statement state has been cleared.
-    async fn on_reset_connection(&mut self) -> Result<(), Self::Error> {
-        Ok(())
+    fn on_reset_connection(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async move { Ok(()) }
     }
 
     /// Enter a decoded COM_CHANGE_USER before parsing its fields or authenticating.
     /// Retire the old connection's application state in place. This is distinct
     /// from RESET CONNECTION and is not called for transport/framing failures.
-    async fn on_change_user_begin(
+    fn on_change_user_begin(
         &mut self,
-    ) -> Result<Option<(u16, [u8; 5], String)>, Self::Error> {
-        Ok(None)
+    ) -> impl Future<Output = Result<Option<(u16, [u8; 5], String)>, Self::Error>> + Send {
+        async move { Ok(None) }
     }
 
     /// Install a successfully authenticated COM_CHANGE_USER request. A rejected
     /// entered request sends one ERR, flushes it and terminates this connection.
-    async fn on_change_user(
+    fn on_change_user(
         &mut self,
         username: &[u8],
         database: Option<&[u8]>,
         character_set: u16,
-    ) -> Result<Option<(ErrorKind, String)>, Self::Error> {
-        let _ = (username, database, character_set);
-        Ok(None)
+    ) -> impl Future<Output = Result<Option<(ErrorKind, String)>, Self::Error>> + Send {
+        async move {
+            let _ = (username, database, character_set);
+            Ok(None)
+        }
     }
 
     /// Called when the client wishes to deallocate resources associated with a previously prepared
     /// statement.
-    async fn on_close<'a>(&'a mut self, stmt: u32)
-    where
-        W: 'async_trait;
+    fn on_close<'a>(&'a mut self, stmt: u32) -> impl Future<Output = ()> + Send;
 
     /// Called when the client issues a query for immediate execution.
     ///
     /// Results should be returned using the given
     /// [`QueryResultWriter`](struct.QueryResultWriter.html).
-    async fn on_query<'a>(
+    fn on_query<'a>(
         &'a mut self,
         query: &'a [u8],
         results: QueryResultWriter<'a, W>,
-    ) -> Result<(), Self::Error>;
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
     /// The actual COM_PROCESS_INFO packet. This is always the backend's
     /// legacy short producer, never a SQL source or GLOBAL SHOW policy.
-    async fn on_process_info<'a>(
+    fn on_process_info<'a>(
         &'a mut self,
         results: QueryResultWriter<'a, W>,
-    ) -> Result<(), Self::Error>
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send
     where
         W: AsyncWrite + Unpin,
     {
-        results
-            .error(
-                ErrorKind::ER_NOT_SUPPORTED_YET,
-                b"COM_PROCESS_INFO callback is not installed",
-            )
-            .await
-            .map_err(Self::Error::from)
+        async move {
+            results
+                .error(
+                    ErrorKind::ER_NOT_SUPPORTED_YET,
+                    b"COM_PROCESS_INFO callback is not installed",
+                )
+                .await
+                .map_err(Self::Error::from)
+        }
     }
 
-    async fn on_query_bindings<'a>(
+    fn on_query_bindings<'a>(
         &'a mut self,
         _bindings: ParsedBindings<'a>,
         results: QueryResultWriter<'a, W>,
-    ) -> Result<(), Self::Error>
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send
     where
         W: AsyncWrite + Unpin,
     {
-        results
-            .error(
-                ErrorKind::ER_NOT_SUPPORTED_YET,
-                b"negotiated query bindings require an installed command consumer",
-            )
-            .await
-            .map_err(Self::Error::from)
+        async move {
+            results
+                .error(
+                    ErrorKind::ER_NOT_SUPPORTED_YET,
+                    b"negotiated query bindings require an installed command consumer",
+                )
+                .await
+                .map_err(Self::Error::from)
+        }
     }
 
     /// Called before LOCAL admission on the same command owner. The default
     /// handles no attributes; an attribute-capable LOCAL consumer must retain
     /// the actual command payload, not a Session name map.
-    async fn preflight_local_infile_with_bindings<'writer>(
+    fn preflight_local_infile_with_bindings<'writer>(
         &mut self,
         bindings: &ParsedBindings<'_>,
         client_supports_local: bool,
         results: QueryResultWriter<'writer, W>,
-    ) -> Result<LocalInfilePreflight<'writer, W>, Self::Error> {
-        if !bindings.slots().is_empty() {
-            return Ok(LocalInfilePreflight::Continue(results));
+    ) -> impl Future<Output = Result<LocalInfilePreflight<'writer, W>, Self::Error>> + Send {
+        async move {
+            if !bindings.slots().is_empty() {
+                return Ok(LocalInfilePreflight::Continue(results));
+            }
+            self.preflight_local_infile(bindings.suffix(), client_supports_local, results)
+                .await
         }
-        self.preflight_local_infile(bindings.suffix(), client_supports_local, results)
-            .await
     }
 
     /// Called after an in-flight query future is dropped because the peer disconnected or sent a
     /// new command before consuming the current response. Implementations should release
     /// statement-scoped resources; dropping the query future remains the primary cancellation
     /// signal for execution streams.
-    async fn on_query_cancelled(&mut self) -> Result<(), Self::Error> {
-        Ok(())
+    fn on_query_cancelled(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async move { Ok(()) }
     }
 
     /// Called after a text or prepared query response has completed.
-    async fn on_query_finished(&mut self) -> Result<(), Self::Error> {
-        Ok(())
+    fn on_query_finished(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async move { Ok(()) }
     }
 
     /// Called exactly once after the command loop stops, whether by COM_QUIT,
     /// peer disconnect, idle timeout, malformed input, or transport failure.
-    async fn on_disconnect(&mut self) -> Result<(), Self::Error> {
-        Ok(())
+    fn on_disconnect(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async move { Ok(()) }
     }
 
     /// Resolves when an administrator has requested teardown of this
     /// connection. The command loop flushes any completed response before it
     /// observes this signal on the next read boundary.
-    fn connection_shutdown(&self) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
-        Box::pin(std::future::pending())
+    fn connection_shutdown(&self) -> impl Future<Output = ()> + Send + 'static {
+        std::future::pending()
     }
 
     /// Maximum time to wait between commands. `None` disables protocol-owned
@@ -888,68 +915,77 @@ pub trait AsyncMysqlShim<W: Send> {
 
     /// Runs after the successful authentication response, before the first command.
     /// A failure is delivered on that command boundary, never as a false auth failure.
-    async fn initialize_connection(&mut self) -> Option<(ErrorKind, String)> {
-        None
+    fn initialize_connection(
+        &mut self,
+    ) -> impl Future<Output = Option<(ErrorKind, String)>> + Send {
+        async move { None }
     }
 
     /// Called when the client asks for field metadata using COM_FIELD_LIST.
     ///
     /// mysql CLI uses this deprecated command while loading table-completion
     /// metadata for interactive sessions.
-    async fn on_list_fields<'a>(
+    fn on_list_fields<'a>(
         &'a mut self,
         _payload: &'a [u8],
         results: QueryResultWriter<'a, W>,
-    ) -> Result<(), Self::Error>
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send
     where
         W: AsyncWrite + Unpin,
     {
-        results.field_list(&[]).await?;
-        Ok(())
+        async move {
+            results.field_list(&[]).await?;
+            Ok(())
+        }
     }
 
     /// Parse and authorize a possible LOCAL request before the protocol sends
     /// 0xfb. Capability absence is an admission fact, not permission to skip
     /// parsing and silently reinterpret the command as ordinary SQL.
-    async fn preflight_local_infile<'writer>(
+    fn preflight_local_infile<'writer>(
         &mut self,
         _query: &[u8],
         _client_supports_local: bool,
         results: QueryResultWriter<'writer, W>,
-    ) -> Result<LocalInfilePreflight<'writer, W>, Self::Error> {
-        Ok(LocalInfilePreflight::Continue(results))
+    ) -> impl Future<Output = Result<LocalInfilePreflight<'writer, W>, Self::Error>> + Send {
+        async move { Ok(LocalInfilePreflight::Continue(results)) }
     }
 
     /// Called for each LOCAL INFILE data packet.
-    async fn on_local_infile_data<'a>(&'a mut self, _data: &'a [u8]) -> Result<(), Self::Error> {
-        Ok(())
+    fn on_local_infile_data<'a>(
+        &'a mut self,
+        _data: &'a [u8],
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async move { Ok(()) }
     }
 
     /// Discard an in-progress LOCAL INFILE transfer after the protocol layer
     /// rejects its payload. The reader drains through the terminating packet
     /// before invoking this callback, so the next command stays synchronized.
-    async fn on_local_infile_abort(&mut self) -> Result<(), Self::Error> {
-        Ok(())
+    fn on_local_infile_abort(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async move { Ok(()) }
     }
 
     /// Called after the terminating empty LOCAL INFILE packet.
-    async fn on_local_infile_end<'a>(
+    fn on_local_infile_end<'a>(
         &'a mut self,
         results: QueryResultWriter<'a, W>,
-    ) -> Result<(), Self::Error> {
-        let _ = results;
-        Ok(())
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async move {
+            let _ = results;
+            Ok(())
+        }
     }
 
     /// Called when the client switches database, borrowing the original
     /// COM_INIT_DB bytes. The backend owns connection-charset conversion,
     /// database validation, and any SQL error response.
-    async fn on_init<'a>(
+    fn on_init<'a>(
         &'a mut self,
         _: &'a [u8],
         _: InitWriter<'a, W>,
-    ) -> Result<(), Self::Error> {
-        Ok(())
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        async move { Ok(()) }
     }
 
     /// Borrows the original database bytes carried by HandshakeResponse41.
@@ -960,13 +996,15 @@ pub trait AsyncMysqlShim<W: Send> {
     /// flushes it and closes before initialization or command dispatch. Shims
     /// which reject database admission must override this callback; the default
     /// delegates the existing on_init behavior and accepts its successful return.
-    async fn on_initial_database<'a>(
+    fn on_initial_database<'a>(
         &'a mut self,
         database: &'a [u8],
         writer: InitWriter<'a, W>,
-    ) -> Result<bool, Self::Error> {
-        self.on_init(database, writer).await?;
-        Ok(true)
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        async move {
+            self.on_init(database, writer).await?;
+            Ok(true)
+        }
     }
 }
 
@@ -1416,6 +1454,8 @@ where
         let settings = self.shim.network_settings();
         self.reader.set_network_settings(settings.clone());
         self.writer.set_network_settings(settings);
+        self.writer
+            .set_buffer_responses(self.shim.buffer_responses());
         self.writer
             .set_allocation_admission(self.shim.result_allocation_admission());
         if handshake.capabilities.contains(CapabilityFlags::CLIENT_SSL) && !self.secure_transport {
@@ -2050,7 +2090,8 @@ where
                 .set_max_allowed_packet(self.shim.max_allowed_packet());
             // An existing init-connect error owns its original first-command
             // response. Do not replace it with a new read-admission condition.
-            let mut shutdown = self.shim.connection_shutdown();
+            let shutdown = self.shim.connection_shutdown();
+            tokio::pin!(shutdown);
             if initialization_error.is_none() {
                 // A completed response has already been flushed. An existing
                 // shutdown owns this boundary before another read admission

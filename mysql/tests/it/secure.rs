@@ -36,7 +36,6 @@ mod tls {
 
     struct Backend;
 
-    #[async_trait::async_trait]
     impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for Backend {
         type Error = io::Error;
 
