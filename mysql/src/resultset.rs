@@ -582,7 +582,6 @@ pub struct RowWriter<'a, 'columns, W: AsyncWrite + Unpin> {
     client_capabilities: CapabilityFlags,
     result: Option<QueryResultWriter<'a, W>>,
     bitmap_len: usize,
-    data: PacketBuilder,
     columns: Cow<'columns, [Column]>,
 
     // next column to write for the current row
@@ -610,13 +609,11 @@ where
         columns: Cow<'columns, [Column]>,
     ) -> Self {
         let bitmap_len = (columns.len() + 7 + 2) / 8;
-        let data = PacketBuilder::with_admission(result.writer.allocation_admission());
         Self {
             client_capabilities: result.client_capabilities,
             result: Some(result),
             columns,
             bitmap_len,
-            data,
             col: 0,
             finished: false,
         }
@@ -668,37 +665,37 @@ where
             return Ok(());
         }
 
-        if self.result.as_mut().unwrap().is_bin {
-            if self.col == 0 {
-                // The synchronous encoder can borrow a locked native row.
-                // Keep its bytes here until end_row can read live NET state
-                // after that borrow ends, together with the packet prefix.
-                self.data.resize_zeroed(self.bitmap_len)?;
-            }
-
+        let result = self.result.as_mut().unwrap();
+        if result.is_bin {
             let c = self.columns.get(self.col).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     "row has more columns than specification",
                 )
             })?;
-            if v.is_null() {
-                if c.colflags.contains(ColumnFlags::NOT_NULL_FLAG) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "given NULL value for NOT NULL column",
-                    ));
-                } else {
-                    // https://web.archive.org/web/20170404144156/https://dev.mysql.com/doc/internals/en/null-bitmap.html
-                    // NULL-bitmap-byte = ((field-pos + offset) / 8)
-                    // NULL-bitmap-bit  = ((field-pos + offset) % 8)
-                    self.data.as_mut_slice()[(self.col + 2) / 8] |= 1u8 << ((self.col + 2) % 8);
-                }
-            } else {
-                v.to_mysql_bin(&mut self.data, c)?;
+            let is_null = v.is_null();
+            if is_null && c.colflags.contains(ColumnFlags::NOT_NULL_FLAG) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "given NULL value for NOT NULL column",
+                ));
+            }
+
+            let writer = &mut *result.writer;
+            let previous_len = writer.packet_buffer_len();
+            if self.col == 0 {
+                // The binary row marker and null bitmap are both zeroed.
+                writer.start_zeroed_packet(1 + self.bitmap_len)?;
+            }
+            if is_null {
+                let bit = self.col + 2;
+                writer.packet_payload_mut()[1 + bit / 8] |= 1u8 << (bit % 8);
+            } else if let Err(error) = v.to_mysql_bin(writer, c) {
+                writer.truncate_packet(previous_len);
+                return Err(error);
             }
         } else {
-            v.to_mysql_text(self.result.as_mut().unwrap().writer)?;
+            v.to_mysql_text(result.writer)?;
         }
         self.col += 1;
         Ok(())
@@ -718,15 +715,6 @@ where
             ));
         }
 
-        if self.result.as_mut().unwrap().is_bin {
-            self.result.as_mut().unwrap().writer.write_u8(0x00)?;
-            self.result
-                .as_mut()
-                .unwrap()
-                .writer
-                .write_all(self.data.as_slice())?;
-            self.data.clear();
-        }
         self.result.as_mut().unwrap().writer.end_packet().await?;
         self.col = 0;
 
@@ -750,6 +738,16 @@ where
             }
         }
         self.end_row().await
+    }
+}
+
+impl<W: AsyncWrite + Unpin> Drop for RowWriter<'_, '_, W> {
+    fn drop(&mut self) {
+        if let Some(result) = &mut self.result {
+            if result.is_bin {
+                result.writer.truncate_packet(0);
+            }
+        }
     }
 }
 

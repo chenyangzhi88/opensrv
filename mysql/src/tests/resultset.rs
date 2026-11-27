@@ -944,7 +944,7 @@ async fn regular_materializing_sink_metadata_ends_in_bare_command_ok_under_every
 }
 
 #[tokio::test]
-async fn binary_row_clear_retains_its_original_capacity_and_drop_releases_raw_bytes() {
+async fn binary_rows_use_the_packet_capacity_without_end_row_allocation() {
     use std::sync::{Arc, Mutex};
     struct RowLease(Arc<Mutex<usize>>, usize);
     impl Drop for RowLease {
@@ -980,13 +980,17 @@ async fn binary_row_clear_retains_its_original_capacity_and_drop_releases_raw_by
     rows.write_col(&b"\xff\0x"[..]).unwrap();
     let before = *used.lock().unwrap();
     assert!(before > baseline);
-    rows.end_row().await.unwrap();
-    let retained = *used.lock().unwrap();
-    assert!(retained > 0, "the physical row capacity survives clear");
-    rows.write_col(&[b'x'; 32][..]).unwrap();
     denied.store(true, std::sync::atomic::Ordering::Release);
+    rows.end_row().await.unwrap();
     assert_eq!(
-        rows.end_row().await.unwrap_err().kind(),
+        *used.lock().unwrap(),
+        before,
+        "the encoded packet keeps its existing grant"
+    );
+    rows.write_col(&b"\xff\0x"[..]).unwrap();
+    rows.end_row().await.unwrap();
+    assert_eq!(
+        rows.write_col(&[b'x'; 32][..]).unwrap_err().kind(),
         std::io::ErrorKind::OutOfMemory
     );
     drop(rows);
@@ -1027,8 +1031,7 @@ async fn cursor_fetch_binary_rows_keep_the_original_buffer_admission_and_last_ow
                 let calls = Arc::clone(&calls);
                 Arc::new(move |bytes| {
                     calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    // The row buffer is admitted before the deferred packet
-                    // prefix. Refuse its first allocation, before any NET write.
+                    // Refuse the direct packet's first allocation, before any NET write.
                     if deny_growth {
                         return Err(std::io::ErrorKind::OutOfMemory.into());
                     }
@@ -1208,9 +1211,49 @@ async fn refused_or_abandoned_binary_rows_do_not_enter_the_live_network_callback
             rows.write_col(7i32).unwrap();
         }
         drop(rows);
+        assert_eq!(packets.packet_buffer_len(), 0, "abandoning a row discards its packet");
         drop(packets);
         assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(state.lock().unwrap().visible.is_empty());
         assert!(state.lock().unwrap().buffered.is_empty());
     }
+}
+
+#[tokio::test]
+async fn failed_binary_column_rewinds_only_its_unfinished_bytes() {
+    struct PartialWrite;
+
+    impl crate::ToMysqlValue for PartialWrite {
+        fn to_mysql_text<W: std::io::Write>(&self, _: &mut W) -> std::io::Result<()> {
+            unreachable!()
+        }
+
+        fn to_mysql_bin<W: std::io::Write>(
+            &self,
+            writer: &mut W,
+            _: &Column,
+        ) -> std::io::Result<()> {
+            writer.write_all(b"discard")?;
+            Err(std::io::ErrorKind::InvalidData.into())
+        }
+    }
+
+    let state = std::sync::Arc::new(std::sync::Mutex::new(ProgressState::default()));
+    let mut packets = PacketWriter::new(ProgressWriter(state.clone()));
+    let columns = [progress_column(), progress_column()];
+    let mut rows = QueryResultWriter::new(&mut packets, true, CapabilityFlags::CLIENT_PROTOCOL_41)
+        .start_cursor_fetch(&columns)
+        .await
+        .unwrap();
+    assert!(rows.write_col(PartialWrite).is_err());
+    rows.write_col(7i32).unwrap();
+    assert!(rows.write_col(PartialWrite).is_err());
+    rows.write_col(8i32).unwrap();
+    rows.end_row().await.unwrap();
+    rows.flush_progress().await.unwrap();
+
+    assert_eq!(
+        visible_packets(&state),
+        [vec![0, 0, 7, 0, 0, 0, 8, 0, 0, 0]]
+    );
 }

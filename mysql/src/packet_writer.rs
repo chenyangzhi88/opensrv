@@ -44,13 +44,9 @@ impl<W> Write for PacketWriter<W> {
             return Ok(0);
         }
 
-        let builder = &mut self.packet_builder;
-        if builder.is_empty() {
-            let header_len = if self.compression == CompressionAlgorithm::None {
-                PACKET_HEADER_SIZE
-            } else {
-                0
-            };
+        if self.packet_builder.is_empty() {
+            let header_len = self.header_len();
+            let builder = &mut self.packet_builder;
             let required = buf.len().checked_add(header_len).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::OutOfMemory, "MySQL packet capacity overflow")
             })?;
@@ -72,7 +68,7 @@ impl<W> Write for PacketWriter<W> {
             builder.buffer.extend_from_slice(buf);
             Ok(buf.len())
         } else {
-            builder.write(buf)
+            self.packet_builder.write(buf)
         }
     }
 
@@ -92,6 +88,37 @@ impl<W> PacketWriter<W> {
             network_settings: None,
         }
     }
+    fn header_len(&self) -> usize {
+        if self.compression == CompressionAlgorithm::None {
+            PACKET_HEADER_SIZE
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn start_zeroed_packet(&mut self, payload_len: usize) -> io::Result<()> {
+        debug_assert!(self.packet_builder.is_empty());
+        let length = self.header_len().checked_add(payload_len).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::OutOfMemory, "MySQL packet capacity overflow")
+        })?;
+        // Row encoding may hold a synchronous data loan. This operation only
+        // admits and initializes the buffer. Live NET settings belong to I/O.
+        self.packet_builder.resize_zeroed(length)
+    }
+
+    pub(crate) fn packet_buffer_len(&self) -> usize {
+        self.packet_builder.buffer.len()
+    }
+
+    pub(crate) fn packet_payload_mut(&mut self) -> &mut [u8] {
+        let header_len = self.header_len();
+        &mut self.packet_builder.buffer[header_len..]
+    }
+
+    pub(crate) fn truncate_packet(&mut self, buffer_len: usize) {
+        self.packet_builder.buffer.truncate(buffer_len);
+    }
+
     pub(crate) fn set_network_settings(&mut self, settings: Option<crate::NetworkSettings>) {
         self.network_settings = settings;
     }
