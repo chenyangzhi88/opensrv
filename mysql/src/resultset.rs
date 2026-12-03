@@ -241,6 +241,11 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
         }
     }
 
+    /// Whether this response writes binary protocol rows.
+    pub fn uses_binary_rows(&self) -> bool {
+        self.is_bin
+    }
+
     async fn finalize(&mut self, more_exists: bool) -> io::Result<()> {
         let mut status = StatusFlags::empty();
         if more_exists {
