@@ -289,9 +289,8 @@ async fn continuation_sequence_wraps_and_bad_sequence_is_an_error_not_a_panic() 
         assert!(reader.next_async().await.unwrap().is_none());
 
         let mut deferred = PacketReader::new(&b""[..]);
-        deferred.prepend_packet(last, parsed.as_ref());
-        assert_eq!(deferred.bytes.as_ref(), encoded.as_ref());
-        let (deferred_last, deferred_payload) = deferred.next_async().await.unwrap().unwrap();
+        deferred.deferred_packet = Some((last, parsed));
+        let (deferred_last, deferred_payload) = deferred.next_async_in_exchange(first).await.unwrap().unwrap();
         assert_eq!(deferred_last, last);
         assert_eq!(deferred_payload.as_ref(), payload.as_ref());
     }

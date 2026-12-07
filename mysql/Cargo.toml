@@ -21,20 +21,22 @@ tls = ["tokio-rustls", "pin-project-lite"]
 [dependencies]
 async-trait = "0.1.52"
 byteorder = "1.4.3"
-bytes = "1.7.0"
+bytes = "1.9"
 chrono = "0.4.20"
 flate2 = "1"
-zstd = "0.13"
+zstd = { version = "0.13", features = ["experimental"] }
+zeroize = "1"
+rand_core = { version = "0.6", features = ["getrandom"] }
 mysql_common = { version = "0.32.0", features = ["chrono"] }
 nom = "7.1.0"
-rsa = { version = "0.9", features = ["pem", "sha1"] }
-sha1 = "0.10"
-sha2 = "0.10"
 tokio = { version = "1.17.0", features = ["io-util", "io-std", "macros", "time"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring"] }
 pin-project-lite = { version = "0.2.9", optional = true }
 
 [dev-dependencies]
+rsa = { version = "0.9", features = ["pem", "sha1"] }
+sha1 = "0.10"
+sha2 = "0.10"
 mysql = "=24.0.0"
 mysql_async = "=0.34.2"
 tokio = { version = "1.0", features = ["full"] }

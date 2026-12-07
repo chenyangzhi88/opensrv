@@ -40,7 +40,6 @@ where
     W: AsyncWrite + Send + Unpin,
 {
     let (handshake, seq, client_capabilities, uncompressed_allowed, reader) = init_params;
-    let reader = PacketReader::new(reader);
     let writer = PacketWriter::new(writer);
 
     let process_use_statement_on_query = opts.process_use_statement_on_query;

@@ -18,8 +18,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
-/// Actual retained allocation owner supplied by the backend. This does not
-/// cover the protocol's existing receive/decompression buffers.
+/// Allocation permit supplied by the backend and retained by the physical owner.
 pub trait CommandAllocationLease: Send + Sync {}
 impl<T: Send + Sync> CommandAllocationLease for T {}
 pub type CommandAllocation = Arc<dyn CommandAllocationLease>;
@@ -98,7 +97,7 @@ pub struct ParsedBindings<'a> {
     execute_flags: u8,
     suffix: &'a [u8],
     packet_owner: Option<bytes::Bytes>,
-    long_data: Option<&'a HashMap<u16, Vec<u8>>>,
+    long_data: Option<&'a HashMap<u16, crate::LongData>>,
     bound_types: Option<&'a mut Vec<(u16, bool)>>,
     type_allocation: Option<&'a mut Option<CommandAllocation>>,
     admission: Option<CommandAllocationAdmission>,
@@ -260,7 +259,7 @@ pub struct ParamParser<'a> {
     decoded: Option<ParsedBindings<'a>>,
     params: u16,
     bytes: &'a [u8],
-    long_data: Option<&'a HashMap<u16, Vec<u8>>>,
+    long_data: Option<&'a HashMap<u16, crate::LongData>>,
     bound_types: Option<&'a mut Vec<(u16, bool)>>,
     type_allocation: Option<&'a mut Option<CommandAllocation>>,
     named: bool,
@@ -453,7 +452,7 @@ struct SlotLayout<'a, 'types> {
     nullmap: &'a [u8],
     descriptors: &'a [u8],
     input: &'a [u8],
-    long_data: Option<&'a HashMap<u16, Vec<u8>>>,
+    long_data: Option<&'a HashMap<u16, crate::LongData>>,
     types: Option<&'types [(u16, bool)]>,
 }
 impl<'a> SlotLayout<'a, '_> {

@@ -82,50 +82,37 @@ async fn original_sha2_switch_and_full_auth_keep_the_same_packet_charset() {
     }
 }
 
-#[test]
-fn cleartext_full_auth_candidate_is_transient_and_nul_terminated() {
-    assert_eq!(
-        decode_caching_sha2_full_auth(
-            || panic!("TLS cleartext must not borrow RSA keys"),
-            b"nonce", b"secret\0", true,
-        ),
-        Some(b"secret".to_vec())
-    );
-    assert_eq!(
-        decode_caching_sha2_full_auth(|| "unused", b"nonce", b"secret", true),
-        None
-    );
+#[tokio::test]
+async fn cleartext_full_auth_candidate_is_transient_and_nul_terminated() {
+    let (private, _) = rsa_authentication_keys();
+    let decode = |response: &[u8], secure| {
+        decode_caching_sha2_full_auth(private.clone(), b"nonce", zeroize::Zeroizing::new(response.to_vec()), secure)
+    };
+    let clear = decode(b"secret\0", true).await.unwrap();
+    assert_eq!(clear.as_slice(), b"secret");
+    assert!(decode(b"secret", true).await.is_none());
+    assert!(decode(b"secret\0", false).await.is_none());
 }
 
-#[test]
-fn insecure_transport_never_accepts_cleartext_full_auth() {
-    assert_eq!(
-        decode_caching_sha2_full_auth(|| "unused", b"nonce", b"secret\0", false),
-        None
-    );
-}
-
-fn rsa_authentication_keys() -> (&'static str, &'static str) {
+fn rsa_authentication_keys() -> (std::sync::Arc<rsa::RsaPrivateKey>, &'static str) {
     use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey, LineEnding};
     const PRIVATE: &str = include_str!("../../tests/ssl/server.key");
-    static PUBLIC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let public = PUBLIC.get_or_init(|| {
-        rsa::RsaPrivateKey::from_pkcs8_pem(PRIVATE)
-            .unwrap()
-            .to_public_key()
-            .to_public_key_pem(LineEnding::LF)
-            .unwrap()
+    static KEYS: std::sync::OnceLock<(std::sync::Arc<rsa::RsaPrivateKey>, String)> = std::sync::OnceLock::new();
+    let (private, public) = KEYS.get_or_init(|| {
+        let private = rsa::RsaPrivateKey::from_pkcs8_pem(PRIVATE).unwrap();
+        let public = private.to_public_key().to_public_key_pem(LineEnding::LF).unwrap();
+        (std::sync::Arc::new(private), public)
     });
-    (PRIVATE, public.as_str())
+    (private.clone(), public.as_str())
 }
 
-#[test]
-fn rsa_full_auth_uses_oaep_and_removes_the_terminal_nul() {
+#[tokio::test]
+async fn rsa_full_auth_uses_oaep_and_removes_the_terminal_nul() {
     use rsa::pkcs8::DecodePublicKey;
     use rsa::rand_core::OsRng;
     use rsa::{Oaep, RsaPublicKey};
 
-    let (private_pem, public_pem) = rsa_authentication_keys();
+    let (private, public_pem) = rsa_authentication_keys();
     let public = RsaPublicKey::from_public_key_pem(public_pem).unwrap();
     let salt = b"01234567890123456789";
     let mut wire_candidate = b"secret\0".to_vec();
@@ -135,10 +122,8 @@ fn rsa_full_auth_uses_oaep_and_removes_the_terminal_nul() {
     let encrypted = public
         .encrypt(&mut OsRng, Oaep::new::<sha1::Sha1>(), &wire_candidate)
         .unwrap();
-    assert_eq!(
-        decode_caching_sha2_full_auth(|| private_pem, salt, &encrypted, false),
-        Some(b"secret".to_vec())
-    );
+    let clear = decode_caching_sha2_full_auth(private, salt, zeroize::Zeroizing::new(encrypted), false).await.unwrap();
+    assert_eq!(clear.as_slice(), b"secret");
 }
 
 fn change_user_payload(length: &[u8], auth_data: &[u8]) -> Vec<u8> {
@@ -311,7 +296,7 @@ struct AuthShim {
     plugin: &'static str,
     force_full: bool,
     empty_password: bool,
-    rsa_keys: fn() -> (&'static str, &'static str),
+    rsa_keys: fn() -> (std::sync::Arc<rsa::RsaPrivateKey>, &'static str),
     authenticate_calls: Arc<AtomicUsize>,
     cleartext_calls: Arc<AtomicUsize>,
     result_calls: Arc<AtomicUsize>,
@@ -394,9 +379,9 @@ impl<W: tokio::io::AsyncWrite + Unpin + Send> AsyncMysqlShim<W> for AuthShim {
             .lock()
             .unwrap()
             .push(("caching", character_set, initial_handshake));
-        (self.plugin == "caching_sha2_password").then(|| CachingSha2PasswordAuth {
-            rsa_keys: self.rsa_keys,
-            force_full_auth: self.force_full,
+        (self.plugin == "caching_sha2_password").then(|| {
+            let (_, public_key) = (self.rsa_keys)();
+            CachingSha2PasswordAuth { public_key, force_full_auth: self.force_full }
         })
     }
 
@@ -408,10 +393,25 @@ impl<W: tokio::io::AsyncWrite + Unpin + Send> AsyncMysqlShim<W> for AuthShim {
         _salt: &[u8],
         _initial_response: &[u8],
     ) -> Option<CachingSha2PasswordAuth> {
-        (self.plugin == "sha256_password").then(|| CachingSha2PasswordAuth {
-            rsa_keys: self.rsa_keys,
-            force_full_auth: true,
+        (self.plugin == "sha256_password").then(|| {
+            let (_, public_key) = (self.rsa_keys)();
+            CachingSha2PasswordAuth { public_key, force_full_auth: true }
         })
+    }
+
+    async fn decrypt_authentication_password(
+        &self,
+        salt: &[u8],
+        response: &[u8],
+    ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        let (key, _) = (self.rsa_keys)();
+        let mut clear = zeroize::Zeroizing::new(
+            key.decrypt(rsa::Oaep::new::<sha1::Sha1>(), response).ok()?,
+        );
+        for (byte, salt) in clear.iter_mut().zip(salt.iter().cycle()) {
+            *byte ^= salt;
+        }
+        (clear.pop() == Some(0) && !clear.contains(&0)).then_some(clear)
     }
 
     async fn authenticate_cleartext(
@@ -506,7 +506,7 @@ fn auth_shim(plugin: &'static str, force_full: bool) -> AuthShim {
         plugin,
         force_full,
         empty_password: false,
-        rsa_keys: || panic!("this authentication exchange must not borrow RSA keys"),
+        rsa_keys: rsa_authentication_keys,
         authenticate_calls: Arc::new(AtomicUsize::new(0)),
         cleartext_calls: Arc::new(AtomicUsize::new(0)),
         result_calls: Arc::new(AtomicUsize::new(0)),
@@ -928,7 +928,7 @@ async fn caching_sha2_exchange_has_distinct_fast_and_tls_full_paths() {
 }
 
 #[tokio::test]
-async fn sha256_tls_full_auth_does_not_borrow_rsa_keys() {
+async fn sha256_tls_full_auth_accepts_cleartext() {
     let shim = auth_shim("sha256_password", true);
     let calls = Arc::clone(&shim.cleartext_calls);
     let mut intermediary = auth_intermediary(shim, &[], true);
@@ -955,7 +955,7 @@ async fn real_sha2_rsa_full_auth_borrows_the_same_keys_only_for_reply_and_decryp
     use rsa::rand_core::OsRng;
     use rsa::{Oaep, RsaPublicKey};
     static KEY_BORROWS: AtomicUsize = AtomicUsize::new(0);
-    fn observed_keys() -> (&'static str, &'static str) {
+    fn observed_keys() -> (std::sync::Arc<rsa::RsaPrivateKey>, &'static str) {
         KEY_BORROWS.fetch_add(1, Ordering::Relaxed);
         rsa_authentication_keys()
     }

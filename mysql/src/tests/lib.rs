@@ -2815,7 +2815,7 @@ async fn deferred_setter_allocation_failure_is_operational_and_releases_actual_b
         long_data_error: Some(crate::ErrorKind::ER_UNKNOWN_ERROR),
         ..Default::default()
     };
-    state.long_data.insert(0, b"borrowed".to_vec());
+    state.long_data.insert(0, crate::LongData { bytes: b"borrowed".to_vec(), allocation: None });
     let calls = Arc::new(AtomicUsize::new(0));
     let current = Arc::new(AtomicUsize::new(0));
     let admission: CommandAllocationAdmission = {
@@ -2928,7 +2928,7 @@ async fn early_deferred_gate_retains_same_value_and_admission_until_actual_state
         long_data_error: Some(crate::ErrorKind::ER_WRONG_ARGUMENTS),
         ..Default::default()
     };
-    state.long_data.insert(0, b"same-owner".to_vec());
+    state.long_data.insert(0, crate::LongData { bytes: b"same-owner".to_vec(), allocation: None });
     let pointer = state.long_data[&0].as_ptr();
     let mut output = Vec::new();
     {

@@ -108,7 +108,7 @@ fn long_data_keeps_its_execute_parameter_type() {
         params: 1,
         ..StatementData::default()
     };
-    statement.long_data.insert(0, b"payload".to_vec());
+    statement.long_data.insert(0, crate::LongData { bytes: b"payload".to_vec(), allocation: None });
     let input = [0x00, 0x01, ColumnType::MYSQL_TYPE_BLOB as u8, 0x00];
     let value = legacy(&input, &mut statement)
         .parse()
@@ -357,8 +357,8 @@ fn long_data_is_placeholder_only_null_first_and_type_checked() {
         params: 1,
         ..Default::default()
     };
-    statement.long_data.insert(0, b"first".to_vec());
-    statement.long_data.insert(1, b"not-an-attribute".to_vec());
+    statement.long_data.insert(0, crate::LongData { bytes: b"first".to_vec(), allocation: None });
+    statement.long_data.insert(1, crate::LongData { bytes: b"not-an-attribute".to_vec(), allocation: None });
     let input = [2, 0, 1, 252, 0, 0, 254, 0, 1, b'a', 1, b'x'];
     let bindings = ParamParser::execute(&input, &mut statement, true, 8, Some(admission()))
         .parse_bindings()

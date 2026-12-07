@@ -14,9 +14,8 @@
 
 use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io;
 
-use byteorder::WriteBytesExt;
 use mysql_common::constants::{CapabilityFlags, ColumnFlags, StatusFlags};
 use tokio::io::AsyncWrite;
 

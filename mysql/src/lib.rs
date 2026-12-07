@@ -28,6 +28,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::io::Write;
+use zeroize::Zeroizing;
 
 /// A read-only relation to the actual connection's validated NET variables.
 /// Implementations must fail when the connection owner has gone away.
@@ -290,9 +291,8 @@ where
         result = &mut response => CommandResponseOutcome::Completed(result),
         peer = reader.next_async_new_command(None) => match peer {
             Ok(Some((sequence, packet))) => {
-                let packet = packet.to_vec();
                 let result = response.await;
-                reader.prepend_packet(sequence, &packet);
+                reader.deferred_packet = Some((sequence, packet));
                 CommandResponseOutcome::Completed(result)
             }
             Ok(None) => CommandResponseOutcome::Peer(io::Error::new(
@@ -434,6 +434,16 @@ pub trait AsyncMysqlShim<W: Send>: Send + Sync {
         scramble
     }
 
+    /// Start a new challenge for COM_CHANGE_USER.
+    fn change_user_salt(&mut self) -> [u8; SCRAMBLE_SIZE] {
+        use rand_core::{OsRng, RngCore};
+        let mut salt = [0; SCRAMBLE_SIZE];
+        for byte in &mut salt {
+            *byte = (OsRng.next_u32() as u8 & 0x7f).max(1);
+        }
+        salt
+    }
+
     /// Authenticates with the same raw name, charset and phase used to select
     /// the plugin. The backend, not this transport, owns the canonical name.
     fn authenticate(
@@ -494,9 +504,8 @@ pub trait AsyncMysqlShim<W: Send>: Send + Sync {
         async move { None }
     }
 
-    /// Supplies the RSA key pair used by sha256_password on an unencrypted
-    /// connection. The same container is used because both plugins use OAEP
-    /// with the handshake scramble; sha256_password has no fast-auth phase.
+    /// Supplies the public key and exchange policy for sha256_password.
+    /// The backend keeps the private key and handles OAEP decryption.
     fn sha256_password_auth(
         &self,
         _username: &[u8],
@@ -508,9 +517,18 @@ pub trait AsyncMysqlShim<W: Send>: Send + Sync {
         async move { None }
     }
 
+    /// Decrypts a full-auth response received over an unencrypted connection.
+    fn decrypt_authentication_password(
+        &self,
+        _salt: &[u8],
+        _response: &[u8],
+    ) -> impl Future<Output = Option<Zeroizing<Vec<u8>>>> + Send {
+        async { None }
+    }
+
     /// Verifies the cleartext candidate produced by caching_sha2_password full
-    /// authentication. The protocol layer decrypts the transient candidate but
-    /// never receives durable verifier material from the backend.
+    /// authentication. The protocol layer forwards the transient candidate and never receives
+    /// durable verifier material from the backend.
     fn authenticate_cleartext(
         &self,
         _auth_plugin: &str,
@@ -576,10 +594,9 @@ pub trait AsyncMysqlShim<W: Send>: Send + Sync {
         None
     }
 
-    /// Admit the actual result row/packet buffers before each capacity grows.
-    /// The physical buffer keeps the returned permit until it is dropped.
-    /// This does not negotiate or authorize query attributes.
-    fn result_allocation_admission(&self) -> Option<CommandAllocationAdmission> {
+    /// Admit inbound, outbound, and retained long-data allocations before growth.
+    /// Each allocation keeps its permit until the last physical owner drops.
+    fn wire_allocation_admission(&self) -> Option<CommandAllocationAdmission> {
         None
     }
 
@@ -1008,11 +1025,9 @@ pub trait AsyncMysqlShim<W: Send>: Send + Sync {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CachingSha2PasswordAuth {
-    /// Borrow the process-owned (private, public) PEM pair only when the
-    /// exchange actually sends a public key or decrypts an RSA response.
-    pub rsa_keys: fn() -> (&'static str, &'static str),
+    pub public_key: &'static str,
     /// Skip the cached verifier and exercise the full cleartext/TLS or RSA exchange.
     /// This is primarily useful for deterministic protocol conformance tests.
     pub force_full_auth: bool,
@@ -1029,11 +1044,42 @@ pub struct IntermediaryOptions {
 
 #[derive(Default)]
 struct StatementData {
-    long_data: HashMap<u16, Vec<u8>>,
+    long_data: HashMap<u16, LongData>,
     long_data_error: Option<ErrorKind>,
     bound_types: Vec<(u16, bool)>,
     type_allocation: Option<CommandAllocation>,
     params: u16,
+}
+
+#[derive(Default)]
+struct LongData {
+    bytes: Vec<u8>,
+    allocation: Option<CommandAllocation>,
+}
+
+impl std::ops::Deref for LongData {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl LongData {
+    fn append(&mut self, data: &[u8], limit: usize, admit: Option<&CommandAllocationAdmission>) -> io::Result<()> {
+        let length = self.bytes.len().checked_add(data.len()).filter(|length| *length <= limit)
+            .ok_or_else(|| invalid_data("long-data value exceeds max_allowed_packet"))?;
+        if length > self.bytes.capacity() || (self.allocation.is_none() && admit.is_some()) {
+            let capacity = length.max(self.bytes.capacity().saturating_mul(2)).min(limit);
+            let allocation = packet_reader::admit(admit, capacity + std::mem::size_of::<Self>() * 2)?;
+            let mut bytes = Vec::with_capacity(capacity);
+            bytes.extend_from_slice(&self.bytes);
+            self.bytes = bytes;
+            self.allocation = allocation;
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1237,7 +1283,7 @@ where
             )
             .await?;
 
-        let reader = PacketReader::new(input_stream);
+        let reader = input_stream;
         let writer = PacketWriter::new(output_stream);
 
         let mut mi = AsyncMysqlIntermediary {
@@ -1301,9 +1347,14 @@ where
             status_flags: shim.status_flags(),
         };
 
-        AsyncMysqlIntermediary::<B, R, W>::init_before_ssl_with_config(
+        let mut reader = PacketReader::new(input_stream);
+        reader.set_network_settings(shim.network_settings());
+        reader.set_max_allowed_packet(shim.max_allowed_packet().min(1 << 20));
+        reader.set_allocation_admission(shim.wire_allocation_admission());
+        AsyncMysqlIntermediary::<B, R, W>::read_initial_handshake(
             &config,
-            input_stream,
+            reader,
+            shim.network_settings(),
             output_stream,
             #[cfg(feature = "tls")]
             tls_conf,
@@ -1322,7 +1373,23 @@ where
         (ClientHandshake, u8, CapabilityFlags, bool, PacketReader<R>),
     )> {
         let mut reader = PacketReader::new(input_stream);
+        reader.set_max_allowed_packet(1 << 20);
+        Self::read_initial_handshake(
+            config, reader, None, output_stream,
+            #[cfg(feature = "tls")]
+            tls_conf,
+        ).await
+    }
+
+    async fn read_initial_handshake(
+        config: &ServerHandshakeConfig,
+        mut reader: PacketReader<R>,
+        settings: Option<NetworkSettings>,
+        output_stream: &mut W,
+        #[cfg(feature = "tls")] tls_conf: &Option<std::sync::Arc<ServerConfig>>,
+    ) -> io::Result<(bool, (ClientHandshake, u8, CapabilityFlags, bool, PacketReader<R>))> {
         let mut writer = PacketWriter::new(output_stream);
+        writer.set_network_settings(settings);
         // https://dev.mysql.com/doc/internals/en/connection-phase-packets.html#packet-Protocol::HandshakeV10
         writer.write_all(&[10])?; // protocol 10
 
@@ -1453,11 +1520,13 @@ where
     ) -> Result<(), B::Error> {
         let settings = self.shim.network_settings();
         self.reader.set_network_settings(settings.clone());
+        self.reader.set_max_allowed_packet(self.shim.max_allowed_packet().min(1 << 20));
+        self.reader.set_allocation_admission(self.shim.wire_allocation_admission());
         self.writer.set_network_settings(settings);
         self.writer
             .set_buffer_responses(self.shim.buffer_responses());
         self.writer
-            .set_allocation_admission(self.shim.result_allocation_admission());
+            .set_allocation_admission(self.shim.wire_allocation_admission());
         if handshake.capabilities.contains(CapabilityFlags::CLIENT_SSL) && !self.secure_transport {
             self.writer.set_seq(seq.wrapping_add(1));
             writers::write_err(
@@ -1550,8 +1619,6 @@ where
             )?;
             self.shim
                 .on_client_capabilities(negotiated_capabilities, &handshake.connection_attrs)?;
-            self.reader
-                .set_max_allowed_packet(self.shim.max_allowed_packet());
             let (compression_algorithm, compression_level) = if negotiated_capabilities
                 .contains(CapabilityFlags::CLIENT_COMPRESS)
             {
@@ -1730,9 +1797,9 @@ where
             .shim
             .auth_plugin_for_username(username, character_set, initial_handshake)
             .await?;
-        let mut response = initial_response.to_vec();
+        let mut response = Zeroizing::new(initial_response.to_vec());
         let mut used_password = auth_response_uses_password(&response);
-        let caching_sha2 = if expected == "caching_sha2_password" {
+        let mut caching_sha2 = if expected == "caching_sha2_password" {
             self.shim
                 .caching_sha2_password_auth(
                     username,
@@ -1783,6 +1850,7 @@ where
             && (caching_sha2.is_some() || sha256.is_some());
         if !expected.is_empty()
             && (client_plugin != Some(expected)
+                || (!initial_handshake && auth_response_uses_password(&response))
                 || needs_empty_response_switch
                 || initial_data.is_some_and(|data| !data.is_empty()))
         {
@@ -1809,26 +1877,18 @@ where
             seq = response_seq;
             self.writer
                 .set_compressed_sequence(self.reader.compressed_sequence());
-            response = switched_response.to_vec();
+            response = Zeroizing::new(switched_response.to_vec());
             empty_password_authenticated = None;
             used_password |= auth_response_uses_password(&response);
+            // A plugin switch can replace the proof used to select the exchange.
+            if expected == "caching_sha2_password" {
+                caching_sha2 = self.shim.caching_sha2_password_auth(
+                    username, character_set, initial_handshake, salt, &response,
+                ).await;
+            }
         }
 
         self.writer.set_seq(seq.wrapping_add(1));
-        // Plugin switching can replace the proof used to select the exchange.
-        let caching_sha2 = if expected == "caching_sha2_password" {
-            self.shim
-                .caching_sha2_password_auth(
-                    username,
-                    character_set,
-                    initial_handshake,
-                    salt,
-                    &response,
-                )
-                .await
-        } else {
-            None
-        };
         let authenticated =
             if expected == "caching_sha2_password" && !auth_response_uses_password(&response) {
                 // Empty-password clients have finished the plugin exchange. Validate
@@ -1885,13 +1945,10 @@ where
                     seq = response_seq;
                     self.writer
                         .set_compressed_sequence(self.reader.compressed_sequence());
-                    let mut rsa_keys = None;
                     let full_response = if full_response.as_ref() == [0x02] {
-                        let keys = (caching_sha2.rsa_keys)();
-                        rsa_keys = Some(keys);
                         self.writer.set_seq(seq.wrapping_add(1));
                         self.writer.write_all(&[0x01])?;
-                        self.writer.write_all(keys.1.as_bytes())?;
+                        self.writer.write_all(caching_sha2.public_key.as_bytes())?;
                         self.writer.end_packet().await?;
                         self.writer.flush_all().await?;
                         let (encrypted_seq, encrypted) = self
@@ -1907,17 +1964,17 @@ where
                         seq = encrypted_seq;
                         self.writer
                             .set_compressed_sequence(self.reader.compressed_sequence());
-                        encrypted.to_vec()
+                        Zeroizing::new(encrypted.to_vec())
                     } else {
-                        full_response.to_vec()
+                        Zeroizing::new(full_response.to_vec())
                     };
                     used_password |= full_response.len() > 1;
-                    let candidate = decode_caching_sha2_full_auth(
-                        || rsa_keys.unwrap_or_else(|| (caching_sha2.rsa_keys)()).0,
+                    let candidate = decode_caching_sha2_full_auth::<_, W>(
+                        &self.shim,
                         salt,
-                        &full_response,
+                        full_response,
                         self.secure_transport,
-                    );
+                    ).await;
                     match candidate {
                         Some(candidate) => {
                             self.shim
@@ -1934,11 +1991,8 @@ where
                     }
                 }
             } else if let Some(sha256) = sha256 {
-                let mut rsa_keys = None;
                 let full_response = if response.as_slice() == [0x01] {
-                    let keys = (sha256.rsa_keys)();
-                    rsa_keys = Some(keys);
-                    self.writer.write_all(keys.1.as_bytes())?;
+                    self.writer.write_all(sha256.public_key.as_bytes())?;
                     self.writer.end_packet().await?;
                     self.writer.flush_all().await?;
                     let (encrypted_seq, encrypted) = self
@@ -1954,17 +2008,17 @@ where
                     seq = encrypted_seq;
                     self.writer
                         .set_compressed_sequence(self.reader.compressed_sequence());
-                    encrypted.to_vec()
+                    Zeroizing::new(encrypted.to_vec())
                 } else {
                     response
                 };
                 used_password |= auth_response_uses_password(&full_response);
-                match decode_caching_sha2_full_auth(
-                    || rsa_keys.unwrap_or_else(|| (sha256.rsa_keys)()).0,
+                match decode_caching_sha2_full_auth::<_, W>(
+                    &self.shim,
                     salt,
-                    &full_response,
+                    full_response,
                     self.secure_transport,
-                ) {
+                ).await {
                     Some(candidate) => {
                         self.shim
                             .authenticate_cleartext(
@@ -2072,7 +2126,7 @@ where
     }
 
     async fn run(mut self) -> Result<(), B::Error> {
-        let result = self.run_commands().await;
+        let result = Box::pin(self.run_commands()).await;
         let cleanup = self.shim.on_disconnect().await;
         match result {
             Err(error) => Err(error),
@@ -2257,7 +2311,10 @@ where
                                     loop {
                                         let next_packet = self
                                             .reader
-                                            .next_async_in_exchange(expected_local_infile_seq)
+                                            .next_async_in_exchange_with_idle(
+                                                expected_local_infile_seq,
+                                                self.reader.network_read_timeout()?,
+                                            )
                                             .await;
                                         let (packet_seq, packet) = match next_packet {
                                             Ok(Some(packet)) => packet,
@@ -2616,27 +2673,21 @@ where
                                 self.shim.on_command_finished(packet[0])?;
                                 continue;
                             }
-                            let current = state.long_data.get(&param).map_or(0, Vec::len);
-                            let total = current.checked_add(data.len()).ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    "COM_STMT_SEND_LONG_DATA size overflow",
-                                )
-                            })?;
-                            if total > self.shim.max_allowed_packet() {
-                                // COM_STMT_SEND_LONG_DATA has no response packet.
-                                // MySQL defers an aggregate long-data failure to
-                                // COM_STMT_EXECUTE as ER_UNKNOWN_ERROR, retaining
-                                // the value from before this rejected append.
+                            let mut pending = LongData::default();
+                            let (value, is_new) = match state.long_data.get_mut(&param) {
+                                Some(value) => (value, false),
+                                None => (&mut pending, true),
+                            };
+                            let admission = self.shim.wire_allocation_admission();
+                            if value.append(data, self.shim.max_allowed_packet(), admission.as_ref()).is_err() {
+                                // There is no response to SEND_LONG_DATA. Surface the error on EXECUTE.
                                 state.long_data_error = Some(ErrorKind::ER_UNKNOWN_ERROR);
                                 self.shim.on_command_finished(packet[0])?;
                                 continue;
                             }
-                            state
-                                .long_data
-                                .entry(param)
-                                .or_insert_with(Vec::new)
-                                .extend(data);
+                            if is_new {
+                                state.long_data.insert(param, pending);
+                            }
                         }
                         Command::Close(stmt) => {
                             self.shim.on_close(stmt).await;
@@ -2771,7 +2822,7 @@ where
                                 self.writer.flush_all().await?;
                                 break;
                             }
-                            let salt = self.shim.salt();
+                            let salt = self.shim.change_user_salt();
                             let exchange = self
                                 .authenticate_exchange(
                                     request.username,
@@ -3149,36 +3200,18 @@ fn auth_response_uses_password(response: &[u8]) -> bool {
     !response.is_empty() && response != [0]
 }
 
-fn decode_caching_sha2_full_auth<'key>(
-    private_key_pem: impl FnOnce() -> &'key str,
+async fn decode_caching_sha2_full_auth<B, W>(
+    shim: &B,
     salt: &[u8],
-    response: &[u8],
+    mut response: Zeroizing<Vec<u8>>,
     secure_transport: bool,
-) -> Option<Vec<u8>> {
-    if secure_transport && response.last() == Some(&0) {
-        return Some(response[..response.len() - 1].to_vec());
+) -> Option<Zeroizing<Vec<u8>>>
+where
+    W: tokio::io::AsyncWrite + Send + Unpin,
+    B: AsyncMysqlShim<W>,
+{
+    if secure_transport {
+        return (response.pop() == Some(0) && !response.contains(&0)).then_some(response);
     }
-    use rsa::pkcs1::DecodeRsaPrivateKey;
-    use rsa::pkcs8::DecodePrivateKey;
-    // TLS cleartext does not borrow or initialize RSA state. Every other
-    // path retains its original RSA decoding and rejection behavior.
-    let private_key_pem = private_key_pem();
-    let Ok(private_key) = rsa::RsaPrivateKey::from_pkcs8_pem(private_key_pem)
-        .or_else(|_| rsa::RsaPrivateKey::from_pkcs1_pem(private_key_pem))
-    else {
-        return None;
-    };
-    let Ok(mut clear) = private_key.decrypt(rsa::Oaep::new::<sha1::Sha1>(), response) else {
-        return None;
-    };
-    if salt.is_empty() {
-        return None;
-    }
-    for (index, byte) in clear.iter_mut().enumerate() {
-        *byte ^= salt[index % salt.len()];
-    }
-    (clear.last() == Some(&0)).then(|| {
-        clear.pop();
-        clear
-    })
+    shim.decrypt_authentication_password(salt, &response).await
 }

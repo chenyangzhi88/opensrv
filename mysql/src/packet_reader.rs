@@ -18,7 +18,8 @@ use std::io::prelude::*;
 use std::iter::Enumerate;
 use std::ops::RangeFrom;
 
-use bytes::BytesMut;
+use bytes::{BufMut, Bytes, BytesMut};
+use crate::{CommandAllocation, CommandAllocationAdmission};
 use flate2::read::ZlibDecoder;
 use nom::Needed;
 use tokio::io::AsyncRead;
@@ -98,14 +99,27 @@ struct ReadBufferGuard<'a> {
 }
 
 impl<'a> ReadBufferGuard<'a> {
-    fn new(owner: &'a mut bytes::Bytes, last_size: usize, minimum: usize) -> Self {
-        let (initialized, buffer) =
-            reuse_or_create_buf_with_minimum(std::mem::take(owner), last_size, minimum);
-        Self {
-            owner,
-            buffer,
-            initialized,
-        }
+    fn new(
+        owner: &'a mut Bytes,
+        allocation: &mut Option<CommandAllocation>,
+        admission: Option<&CommandAllocationAdmission>,
+        target: usize,
+    ) -> io::Result<Self> {
+        let initialized = owner.len();
+        let candidate = std::mem::take(owner).try_into_mut();
+        let buffer = match candidate {
+            Ok(bytes) if bytes.capacity() >= target => bytes,
+            candidate => {
+                *owner = match candidate { Ok(bytes) => bytes.freeze(), Err(bytes) => bytes };
+                let permit = admit(admission, target)?;
+                let mut bytes = BytesMut::with_capacity(target);
+                bytes.extend_from_slice(owner);
+                owner.clear();
+                *allocation = permit;
+                bytes
+            }
+        };
+        Ok(Self { owner, buffer, initialized })
     }
 
     fn remaining(&mut self) -> &mut [u8] {
@@ -124,15 +138,41 @@ impl Drop for ReadBufferGuard<'_> {
     }
 }
 
+pub(crate) fn admit(
+    admission: Option<&CommandAllocationAdmission>,
+    bytes: usize,
+) -> io::Result<Option<CommandAllocation>> {
+    admission.map(|admit| admit(bytes)).transpose()
+}
+
+struct LeasedBytes(Bytes, #[allow(dead_code)] CommandAllocation);
+
+impl AsRef<[u8]> for LeasedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+fn leased(bytes: Bytes, allocation: Option<CommandAllocation>) -> Bytes {
+    match allocation {
+        Some(allocation) => Bytes::from_owner(LeasedBytes(bytes, allocation)),
+        None => bytes,
+    }
+}
+
 pub struct PacketReader<R> {
     bytes: bytes::Bytes,
     pub r: R,
     compression: CompressionAlgorithm,
-    compressed_bytes: bytes::Bytes,
+    compressed_bytes: BytesMut,
     compressed_seq: u8,
     new_command_in_progress: bool,
     max_allowed_packet: usize,
     network_settings: Option<crate::NetworkSettings>,
+    admission: Option<CommandAllocationAdmission>,
+    allocation: Option<CommandAllocation>,
+    compressed_allocation: Option<CommandAllocation>,
+    pub(crate) deferred_packet: Option<(u8, Packet)>,
 }
 
 impl<R> PacketReader<R> {
@@ -141,11 +181,15 @@ impl<R> PacketReader<R> {
             bytes: bytes::Bytes::new(),
             r,
             compression: CompressionAlgorithm::None,
-            compressed_bytes: bytes::Bytes::new(),
+            compressed_bytes: BytesMut::new(),
             compressed_seq: 0,
             new_command_in_progress: false,
             max_allowed_packet: DEFAULT_MAX_ALLOWED_PACKET,
             network_settings: None,
+            admission: None,
+            allocation: None,
+            compressed_allocation: None,
+            deferred_packet: None,
         }
     }
 
@@ -155,6 +199,14 @@ impl<R> PacketReader<R> {
 
     pub(crate) fn set_network_settings(&mut self, settings: Option<crate::NetworkSettings>) {
         self.network_settings = settings;
+    }
+
+    pub(crate) fn set_allocation_admission(&mut self, admission: Option<CommandAllocationAdmission>) {
+        self.admission = admission;
+    }
+
+    pub(crate) fn network_read_timeout(&self) -> io::Result<Option<std::time::Duration>> {
+        self.network_settings.as_ref().map(|settings| settings().map(|s| s.read_timeout)).transpose()
     }
 
     fn network_buffer_length(&self) -> io::Result<usize> {
@@ -176,9 +228,11 @@ impl<R> PacketReader<R> {
     fn enable_compression_algorithm(&mut self, compression: CompressionAlgorithm) {
         self.compression = compression;
         self.bytes = bytes::Bytes::new();
-        self.compressed_bytes = bytes::Bytes::new();
+        self.compressed_bytes = BytesMut::new();
         self.compressed_seq = 0;
         self.new_command_in_progress = false;
+        self.allocation = None;
+        self.compressed_allocation = None;
     }
 
     pub(crate) fn reset_compressed_sequence(&mut self) {
@@ -197,44 +251,7 @@ impl<R> PacketReader<R> {
         }
     }
 
-    /// Push an already decoded command back in front of unread bytes. This is used when a
-    /// pipelining client sends its next command immediately after receiving the final response
-    /// packet while the query future is completing bookkeeping.
-    pub(crate) fn prepend_packet(&mut self, last_seq: u8, payload: &[u8]) {
-        let mut encoded = BytesMut::with_capacity(
-            payload
-                .len()
-                .saturating_add(8)
-                .saturating_add(self.bytes.len()),
-        );
-        let mut offset = 0usize;
-        // packet() returns the final physical sequence, which the response
-        // writer needs. Reconstruct this same packet's first sequence rather
-        // than assigning that final sequence to every deferred continuation.
-        let mut seq = first_sequence(last_seq, payload.len());
-        loop {
-            let remaining = payload.len().saturating_sub(offset);
-            let chunk_len = remaining.min(crate::U24_MAX);
-            encoded.extend_from_slice(&[
-                (chunk_len & 0xff) as u8,
-                ((chunk_len >> 8) & 0xff) as u8,
-                ((chunk_len >> 16) & 0xff) as u8,
-                seq,
-            ]);
-            encoded.extend_from_slice(&payload[offset..offset + chunk_len]);
-            offset += chunk_len;
-            seq = seq.wrapping_add(1);
-            if chunk_len < crate::U24_MAX {
-                break;
-            }
-            if offset == payload.len() {
-                encoded.extend_from_slice(&[0, 0, 0, seq]);
-                break;
-            }
-        }
-        encoded.extend_from_slice(&self.bytes);
-        self.bytes = encoded.freeze();
-    }
+
 }
 
 impl<R: Read> PacketReader<R> {
@@ -299,8 +316,11 @@ impl<R: AsyncRead + Unpin> AsyncRead for PacketReader<R> {
     ) -> std::task::Poll<io::Result<()>> {
         // if our buffer have content, send those immediately
         if !self.bytes.is_empty() {
-            buf.put_slice(&self.bytes);
-            self.bytes.clear();
+            let length = buf.remaining().min(self.bytes.len());
+            buf.put_slice(&self.bytes.split_to(length));
+            if self.bytes.is_empty() {
+                self.allocation = None;
+            }
             std::task::Poll::Ready(Ok(()))
         } else {
             std::pin::Pin::new(&mut self.r).poll_read(cx, buf)
@@ -309,10 +329,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for PacketReader<R> {
 }
 
 impl<R: AsyncRead + Unpin> PacketReader<R> {
-    async fn read_network(
+    async fn read_network<B: BufMut>(
         reader: &mut R,
         network_settings: Option<&crate::NetworkSettings>,
-        buffer: &mut [u8],
+        buffer: &mut B,
         partial: bool,
         idle: Option<std::time::Duration>,
     ) -> io::Result<usize> {
@@ -324,7 +344,7 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
             } else {
                 idle
             };
-            let read = reader.read(buffer);
+            let read = reader.read_buf(buffer);
             let result = match timeout {
                 Some(timeout) => tokio::time::timeout(timeout, read).await.map_err(|_| {
                     io::Error::new(
@@ -354,32 +374,8 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
         &mut self,
         idle: Option<std::time::Duration>,
     ) -> io::Result<bool> {
-        while self.compressed_bytes.len() < 7 {
-            let mut buffer = vec![0u8; self.network_buffer_length()?];
-            let partial = !self.compressed_bytes.is_empty() || !self.bytes.is_empty();
-            let read = Self::read_network(
-                &mut self.r,
-                self.network_settings.as_ref(),
-                &mut buffer,
-                partial,
-                idle,
-            )
-            .await?;
-            if read == 0 {
-                return if self.compressed_bytes.is_empty() {
-                    Ok(false)
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated compressed MySQL packet header",
-                    ))
-                };
-            }
-            buffer.truncate(read);
-            let mut combined = BytesMut::with_capacity(self.compressed_bytes.len() + read);
-            combined.extend_from_slice(&self.compressed_bytes);
-            combined.extend_from_slice(&buffer);
-            self.compressed_bytes = combined.freeze();
+        if !self.fill_compressed(7, idle).await? {
+            return Ok(false);
         }
         let compressed_len = (self.compressed_bytes[0] as usize)
             | ((self.compressed_bytes[1] as usize) << 8)
@@ -397,74 +393,94 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
                 ),
             ));
         }
+        if compressed_len == 0 {
+            return Err(invalid_compressed_frame());
+        }
         if compressed_len > self.max_allowed_packet || uncompressed_len > self.max_allowed_packet {
             return Err(compressed_packet_too_large());
         }
-        while self.compressed_bytes.len() < 7 + compressed_len {
-            let mut buffer = vec![
-                0u8;
-                (7 + compressed_len - self.compressed_bytes.len())
-                    .max(self.network_buffer_length()?)
-            ];
-            let read = Self::read_network(
-                &mut self.r,
-                self.network_settings.as_ref(),
-                &mut buffer,
-                true,
-                None,
-            )
-            .await?;
-            if read == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated compressed MySQL packet",
-                ));
-            }
-            buffer.truncate(read);
-            let mut combined = BytesMut::with_capacity(self.compressed_bytes.len() + read);
-            combined.extend_from_slice(&self.compressed_bytes);
-            combined.extend_from_slice(&buffer);
-            self.compressed_bytes = combined.freeze();
-        }
-        let payload = self.compressed_bytes.slice(7..7 + compressed_len);
-        self.compressed_bytes = self.compressed_bytes.slice(7 + compressed_len..);
-        let decoded = if uncompressed_len == 0 {
-            payload.to_vec()
+        self.fill_compressed(7 + compressed_len, None).await?;
+        let payload = &self.compressed_bytes[7..];
+        let decoded_length = if uncompressed_len == 0 {
+            compressed_len
         } else {
-            let mut decoded = Vec::with_capacity(uncompressed_len);
+            uncompressed_len
+        };
+        let start = self.bytes.len();
+        if start.saturating_add(decoded_length) > self.max_allowed_packet.saturating_add(U24_MAX + 8) {
+            return Err(compressed_packet_too_large());
+        }
+        let mut output = ReadBufferGuard::new(
+            &mut self.bytes, &mut self.allocation, self.admission.as_ref(),
+            (start + decoded_length).max(start.saturating_mul(2)).max(1),
+        )?;
+        output.buffer.resize(start + decoded_length, 0);
+        let decoded = output.remaining();
+        if uncompressed_len == 0 {
+            decoded.copy_from_slice(payload);
+        } else {
             match self.compression {
                 CompressionAlgorithm::Zlib => {
-                    ZlibDecoder::new(payload.as_ref())
-                        .take(uncompressed_len as u64 + 1)
-                        .read_to_end(&mut decoded)?;
+                    let _workspace = admit(self.admission.as_ref(), 64 * 1024)?;
+                    decode_frame(ZlibDecoder::new(payload), decoded)?;
                 }
                 CompressionAlgorithm::Zstd => {
-                    zstd::stream::Decoder::new(payload.as_ref())?
-                        .take(uncompressed_len as u64 + 1)
-                        .read_to_end(&mut decoded)?;
+                    use zstd::zstd_safe::zstd_sys::{ZSTD_estimateDStreamSize_fromFrame, ZSTD_isError};
+                    // SAFETY: payload is a readable slice for the duration of the call.
+                    let workspace = unsafe {
+                        ZSTD_estimateDStreamSize_fromFrame(payload.as_ptr().cast(), payload.len())
+                    };
+                    // SAFETY: ZSTD_isError accepts all size_t values.
+                    if unsafe { ZSTD_isError(workspace) } != 0 || workspace > 20 * 1024 * 1024 {
+                        return Err(invalid_compressed_frame());
+                    }
+                    let _workspace = admit(self.admission.as_ref(), workspace)?;
+                    let mut decoder = zstd::stream::Decoder::with_buffer(payload)?;
+                    decoder.window_log_max(24)?;
+                    decode_frame(decoder, decoded)?;
                 }
-                CompressionAlgorithm::None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "received a compressed frame without negotiated compression",
-                    ));
-                }
+                CompressionAlgorithm::None => return Err(invalid_compressed_frame()),
             }
-            if decoded.len() != uncompressed_len {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "compressed MySQL packet length mismatch",
-                ));
-            }
-            decoded
-        };
-        let mut combined = BytesMut::with_capacity(self.bytes.len() + decoded.len());
-        combined.extend_from_slice(&self.bytes);
-        combined.extend_from_slice(&decoded);
-        self.bytes = combined.freeze();
+        }
+        output.complete(decoded_length);
+        drop(output);
+        // Keep the allocation for the next envelope without retaining any payload.
+        self.compressed_bytes.clear();
         // No await remains between decoding and publishing these bytes. A
         // cancelled body read must retry this same header under the same seq.
         self.compressed_seq = self.compressed_seq.wrapping_add(1);
+        Ok(true)
+    }
+
+    async fn fill_compressed(
+        &mut self,
+        target: usize,
+        idle: Option<std::time::Duration>,
+    ) -> io::Result<bool> {
+        if target > self.compressed_bytes.capacity() {
+            let permit = admit(self.admission.as_ref(), target)?;
+            let mut bytes = BytesMut::with_capacity(target);
+            bytes.extend_from_slice(&self.compressed_bytes);
+            self.compressed_bytes = bytes;
+            self.compressed_allocation = permit;
+        }
+        // The read itself is cancellation safe. Publish each successful read
+        // before awaiting again, and leave the reusable prefix in the reader.
+        while self.compressed_bytes.len() < target {
+            let remaining = target - self.compressed_bytes.len();
+            let partial = !self.compressed_bytes.is_empty() || !self.bytes.is_empty();
+            let read = Self::read_network(
+                &mut self.r, self.network_settings.as_ref(), &mut (&mut self.compressed_bytes).limit(remaining),
+                partial, idle,
+            ).await?;
+            if read == 0 {
+                return if self.compressed_bytes.is_empty() {
+                    Ok(false)
+                } else {
+                    Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated compressed MySQL packet"))
+                };
+            }
+        }
         Ok(true)
     }
 
@@ -478,6 +494,9 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
         &mut self,
         idle: Option<std::time::Duration>,
     ) -> io::Result<Option<(u8, Packet)>> {
+        if let Some(packet) = self.deferred_packet.take() {
+            return check_sequence(Some(packet), 0);
+        }
         if !self.new_command_in_progress {
             self.reset_compressed_sequence();
             self.new_command_in_progress = true;
@@ -492,11 +511,22 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
         &mut self,
         expected: u8,
     ) -> io::Result<Option<(u8, Packet)>> {
+        self.next_async_in_exchange_with_idle(expected, None).await
+    }
+
+    pub(crate) async fn next_async_in_exchange_with_idle(
+        &mut self,
+        expected: u8,
+        idle: Option<std::time::Duration>,
+    ) -> io::Result<Option<(u8, Packet)>> {
         // LOCAL admission can win over a pending next-command peek, then
         // publish its filename request. This explicit same-exchange frontier
         // supersedes the peek, without discarding its bytes or resetting NET.
         self.new_command_in_progress = false;
-        let packet = self.next_async().await?;
+        if let Some(packet) = self.deferred_packet.take() {
+            return check_sequence(Some(packet), expected);
+        }
+        let packet = self.next_async_with_idle_timeout(idle).await?;
         check_sequence(packet, expected)
     }
 
@@ -512,21 +542,22 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
                 return Err(packet_too_large());
             }
             if !self.bytes.is_empty() {
-                match packet(self.bytes.clone().into()) {
-                    Ok((rest, p)) => {
-                        if p.1.len() > self.max_allowed_packet {
-                            return Err(packet_too_large());
+                match packet_layout(&self.bytes) {
+                    Ok((offset, length, final_sequence)) => {
+                        let payload = if length < U24_MAX {
+                            leased(self.bytes.slice(4..offset), self.allocation.clone())
+                        } else {
+                            let permit = admit(self.admission.as_ref(), length)?;
+                            leased(join_payload(&self.bytes[..offset], length), permit)
+                        };
+                        self.bytes = self.bytes.slice(offset..);
+                        if self.bytes.is_empty() {
+                            self.allocation = None;
                         }
-                        self.bytes = rest.into();
-                        return Ok(Some(p));
+                        return Ok(Some((final_sequence, Packet::from_bytes(payload))));
                     }
-                    Err(nom::Err::Incomplete(_)) | Err(nom::Err::Error(_)) => {}
-                    Err(nom::Err::Failure(_)) => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "malformed MySQL packet framing",
-                        ));
-                    }
+                    Err(nom::Err::Incomplete(_)) => {}
+                    Err(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed MySQL packet framing")),
                 }
             }
 
@@ -545,11 +576,15 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
             // read more buffer
             let minimum = self.network_buffer_length()?;
             let partial = !self.bytes.is_empty();
-            let mut buffer = ReadBufferGuard::new(&mut self.bytes, last_buffer_size, minimum);
+            let target = calc_new_buf_size_with_minimum(last_buffer_size, minimum);
+            let target = if target <= last_buffer_size { last_buffer_size * 2 } else { target };
+            let mut buffer = ReadBufferGuard::new(
+                &mut self.bytes, &mut self.allocation, self.admission.as_ref(), target,
+            )?;
             let read_cnt = Self::read_network(
                 &mut self.r,
                 self.network_settings.as_ref(),
-                buffer.remaining(),
+                &mut (&mut buffer.buffer).limit(target - last_buffer_size),
                 partial,
                 idle,
             )
@@ -622,6 +657,18 @@ fn packet_too_large() -> io::Error {
         io::ErrorKind::InvalidData,
         "MySQL packet exceeds max_allowed_packet",
     )
+}
+
+fn decode_frame(mut decoder: impl Read, output: &mut [u8]) -> io::Result<()> {
+    decoder.read_exact(output)?;
+    if decoder.read(&mut [0])? != 0 {
+        return Err(invalid_compressed_frame());
+    }
+    Ok(())
+}
+
+fn invalid_compressed_frame() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid compressed MySQL frame")
 }
 
 fn compressed_packet_too_large() -> io::Error {
@@ -771,13 +818,20 @@ impl Deref for Packet {
 // are validated in the same framing pass and joined only after the logical
 // packet is complete, never repeatedly while waiting for its final fragment.
 pub(crate) fn packet(i: NomBytes) -> nom::IResult<NomBytes, (u8, Packet)> {
-    let bytes = i.as_ref();
-    let malformed = || {
-        nom::Err::Failure(nom::error::Error::new(
-            i.clone(),
-            nom::error::ErrorKind::Verify,
-        ))
+    let (offset, length, sequence) = packet_layout(i.as_ref()).map_err(|error| match error {
+        nom::Err::Incomplete(needed) => nom::Err::Incomplete(needed),
+        _ => nom::Err::Failure(nom::error::Error::new(i.clone(), nom::error::ErrorKind::Verify)),
+    })?;
+    let payload = if length < U24_MAX {
+        i.0.slice(4..offset)
+    } else {
+        join_payload(&i.as_ref()[..offset], length)
     };
+    Ok((NomBytes(i.0.slice(offset..)), (sequence, Packet::from_bytes(payload))))
+}
+
+fn packet_layout(bytes: &[u8]) -> Result<(usize, usize, u8), nom::Err<()>> {
+    let malformed = || nom::Err::Failure(());
     let mut offset = 0usize;
     let mut length = 0usize;
     let mut previous: Option<u8> = None;
@@ -805,23 +859,19 @@ pub(crate) fn packet(i: NomBytes) -> nom::IResult<NomBytes, (u8, Packet)> {
         }
         previous = Some(sequence);
     }
-    let payload = if previous.is_none() {
-        i.0.slice(4..offset)
-    } else {
-        let mut payload = BytesMut::with_capacity(length);
-        let mut start = 0;
-        while start < offset {
-            let header = &bytes[start..start + 4];
-            let chunk = usize::from(header[0])
-                | (usize::from(header[1]) << 8)
-                | (usize::from(header[2]) << 16);
-            payload.extend_from_slice(&bytes[start + 4..start + 4 + chunk]);
-            start += 4 + chunk;
-        }
-        payload.freeze()
-    };
-    Ok((
-        NomBytes(i.0.slice(offset..)),
-        (final_sequence, Packet::from_bytes(payload)),
-    ))
+    Ok((offset, length, final_sequence))
+}
+
+fn join_payload(bytes: &[u8], length: usize) -> Bytes {
+    let mut payload = BytesMut::with_capacity(length);
+    let mut start = 0;
+    while start < bytes.len() {
+        let header = &bytes[start..start + 4];
+        let chunk = usize::from(header[0])
+            | (usize::from(header[1]) << 8)
+            | (usize::from(header[2]) << 16);
+        payload.extend_from_slice(&bytes[start + 4..start + 4 + chunk]);
+        start += 4 + chunk;
+    }
+    payload.freeze()
 }
