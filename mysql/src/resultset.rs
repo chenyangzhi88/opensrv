@@ -705,6 +705,14 @@ where
         Ok(())
     }
 
+    /// Discard the active row while retaining already completed packets.
+    pub fn discard_active_row(&mut self) {
+        if !self.columns.is_empty() {
+            self.result.as_mut().unwrap().writer.truncate_packet(0);
+            self.col = 0;
+        }
+    }
+
     /// Indicate that no more column data will be written for the current row.
     pub async fn end_row(&mut self) -> io::Result<()> {
         if self.columns.is_empty() {

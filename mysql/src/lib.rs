@@ -25,7 +25,9 @@
 extern crate mysql_common as myc;
 
 use std::collections::HashMap;
-use std::future::Future;
+use std::future::{poll_fn, Future};
+use std::pin::Pin;
+use std::task::Poll;
 use std::io;
 use std::io::Write;
 use zeroize::Zeroizing;
@@ -302,6 +304,10 @@ where
             Err(error) => CommandResponseOutcome::Peer(error),
         },
     }
+}
+
+async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }
 
 /// MySQL-compatible backend with statically dispatched, Send command futures.
@@ -911,6 +917,15 @@ pub trait AsyncMysqlShim<W: Send>: Send + Sync {
     /// peer disconnect, idle timeout, malformed input, or transport failure.
     fn on_disconnect(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
         async move { Ok(()) }
+    }
+
+    /// Enables the synchronous shutdown check at ready command boundaries.
+    /// When enabled, both methods must observe the same teardown signal.
+    const HAS_IMMEDIATE_SHUTDOWN_CHECK: bool = false;
+
+    /// Whether teardown has already been requested for this connection.
+    fn is_shutdown(&self) -> bool {
+        false
     }
 
     /// Resolves when an administrator has requested teardown of this
@@ -2142,6 +2157,9 @@ where
         let shutdown = self.shim.connection_shutdown();
         tokio::pin!(shutdown);
         loop {
+            if self.shim.is_shutdown() {
+                break;
+            }
             self.reader
                 .set_max_allowed_packet(self.shim.max_allowed_packet());
             // An existing init-connect error owns its original first-command
@@ -2150,10 +2168,19 @@ where
                 // A completed response has already been flushed. An existing
                 // shutdown owns this boundary before another read admission
                 // can report a second condition on the closed connection.
-                let admission = tokio::select! {
-                    biased;
-                    _ = &mut shutdown => break,
-                    admission = self.shim.before_command_read() => admission?,
+                let admission = self.shim.before_command_read();
+                tokio::pin!(admission);
+                let admission = match if B::HAS_IMMEDIATE_SHUTDOWN_CHECK {
+                    poll_once(admission.as_mut()).await
+                } else {
+                    Poll::Pending
+                } {
+                    Poll::Ready(result) => result?,
+                    Poll::Pending => tokio::select! {
+                        biased;
+                        _ = &mut shutdown => break,
+                        result = &mut admission => result?,
+                    },
                 };
                 if let Some((code, state, message)) = admission {
                     // Native net_new_transaction resets only pkt_nr before
@@ -2166,11 +2193,24 @@ where
                     break;
                 }
             }
-            let read = self.reader.next_async_new_command(self.shim.idle_timeout());
-            let packet = tokio::select! {
-                biased;
-                _ = &mut shutdown => break,
-                packet = read => packet.map_err(B::Error::from)?,
+            if self.shim.is_shutdown() {
+                break;
+            }
+            let packet = {
+                let read = self.reader.next_async_new_command(self.shim.idle_timeout());
+                tokio::pin!(read);
+                match if B::HAS_IMMEDIATE_SHUTDOWN_CHECK {
+                    poll_once(read.as_mut()).await
+                } else {
+                    Poll::Pending
+                } {
+                    Poll::Ready(result) => result.map_err(B::Error::from)?,
+                    Poll::Pending => tokio::select! {
+                        biased;
+                        _ = &mut shutdown => break,
+                        result = &mut read => result.map_err(B::Error::from)?,
+                    },
+                }
             };
             let Some((seq, packet)) = packet else {
                 break;

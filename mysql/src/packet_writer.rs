@@ -192,10 +192,7 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
             })
             .await?;
             if written == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "MySQL NET write returned zero",
-                ));
+                return Err(write_zero());
             }
             bytes = &bytes[written..];
         }
@@ -241,16 +238,33 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
         if length == 0 {
             return Ok(());
         }
-        let mut packet = self.packet_builder.take_buffer();
-        self.write_network(&packet.buffer[..length]).await?;
-        if packet.buffer.len() == length {
-            packet.clear();
-        } else {
-            // A caller can flush completed packets while assembling another.
-            let remaining = packet.buffer.len() - length;
-            packet.buffer.copy_within(length.., 0);
-            packet.buffer.truncate(remaining);
+        let mut write = |cx: &mut Context<'_>| {
+            Pin::new(&mut self.output_stream)
+                .poll_write(cx, &self.packet_builder.buffer[..length])
+        };
+        let first = poll_fn(|cx| Poll::Ready(write(cx))).await;
+        if matches!(&first, Poll::Ready(Ok(written)) if *written == length) {
+            self.packet_builder.consume_completed(length);
+            if self.packet_builder.is_empty()
+                && self.packet_builder.buffer.capacity() > MAX_RETAINED_PACKET_CAPACITY
+            {
+                drop(self.packet_builder.take_buffer());
+            }
+            return Ok(());
         }
+
+        // A suspended or failed write takes ownership of the bytes and their
+        // grant. Cancelling it cannot leave a partially published packet queued.
+        let mut packet = self.packet_builder.take_buffer();
+        let written = finish_network_write(self.network_settings.as_ref(), first, |cx| {
+            Pin::new(&mut self.output_stream).poll_write(cx, &packet.buffer[..length])
+        })
+        .await?;
+        if written == 0 {
+            return Err(write_zero());
+        }
+        self.write_network(&packet.buffer[written..length]).await?;
+        packet.consume_completed(length);
         if !packet.is_empty() || packet.buffer.capacity() <= MAX_RETAINED_PACKET_CAPACITY {
             self.packet_builder.restore_buffer(packet);
         }
@@ -359,9 +373,16 @@ async fn poll_network_write<T>(
     network_settings: Option<&crate::NetworkSettings>,
     mut operation: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> io::Result<T> {
-    // Resolve the probe even on Pending so only a stalled or interrupted
-    // operation enters the timeout/retry path.
-    let interrupted = match poll_fn(|cx| Poll::Ready(operation(cx))).await {
+    let first = poll_fn(|cx| Poll::Ready(operation(cx))).await;
+    finish_network_write(network_settings, first, operation).await
+}
+
+async fn finish_network_write<T>(
+    network_settings: Option<&crate::NetworkSettings>,
+    first: Poll<io::Result<T>>,
+    mut operation: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
+) -> io::Result<T> {
+    let interrupted = match first {
         Poll::Pending => None,
         Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => Some(error),
         Poll::Ready(result) => return result,
@@ -396,6 +417,10 @@ async fn poll_network_write<T>(
             result => return result,
         }
     }
+}
+
+fn write_zero() -> io::Error {
+    io::Error::new(io::ErrorKind::WriteZero, "MySQL NET write returned zero")
 }
 
 fn classic_header(payload_len: usize, sequence: u8) -> [u8; PACKET_HEADER_SIZE] {
@@ -526,6 +551,17 @@ impl PacketBuilder {
     pub(crate) fn clear(&mut self) {
         // clear retains the physical allocation and therefore its same permit.
         self.buffer.clear();
+    }
+
+    fn consume_completed(&mut self, length: usize) {
+        if self.buffer.len() == length {
+            self.clear();
+        } else {
+            // A caller can flush completed packets while assembling another.
+            let remaining = self.buffer.len() - length;
+            self.buffer.copy_within(length.., 0);
+            self.buffer.truncate(remaining);
+        }
     }
 
     fn is_empty(&self) -> bool {
