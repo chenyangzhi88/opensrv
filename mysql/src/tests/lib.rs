@@ -2960,7 +2960,7 @@ async fn early_deferred_gate_retains_same_value_and_admission_until_actual_state
                 .await
                 .unwrap();
             assert_eq!(state.long_data[&0].as_ptr(), pointer);
-            assert_eq!(state.long_data[&0], b"same-owner");
+            assert_eq!(&*state.long_data[&0], b"same-owner");
             assert_eq!(state.bound_types, vec![(254, false)]);
             assert_eq!(
                 current.load(Ordering::SeqCst),

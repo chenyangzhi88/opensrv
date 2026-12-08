@@ -341,7 +341,7 @@ async fn compressed_partial_headers_are_not_clean_eof_and_logical_limit_precedes
             assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
             assert_eq!(
                 error.to_string(),
-                "truncated compressed MySQL packet header"
+                "truncated compressed MySQL packet"
             );
         }
         let mut reader = PacketReader::new(&b""[..]);
@@ -504,6 +504,21 @@ fn buffered_packet_bypasses_network_settings_and_timeout() {
         .unwrap();
     assert_eq!(sequence, 1);
     assert_eq!(second.as_ref(), b"b");
+}
+
+#[test]
+fn immediately_ready_packet_does_not_install_an_idle_timeout() {
+    use futures::FutureExt;
+
+    let mut reader = PacketReader::new(&b"\x01\0\0\0a"[..]);
+    let (sequence, packet) = reader
+        .next_async_with_idle_timeout(Some(std::time::Duration::from_secs(1)))
+        .now_or_never()
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(sequence, 0);
+    assert_eq!(packet.as_ref(), b"a");
 }
 
 #[tokio::test]

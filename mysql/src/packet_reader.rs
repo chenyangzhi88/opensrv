@@ -336,15 +336,34 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
         partial: bool,
         idle: Option<std::time::Duration>,
     ) -> io::Result<usize> {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let mut operation = |cx: &mut std::task::Context<'_>| {
+            std::pin::pin!(reader.read_buf(buffer)).poll(cx)
+        };
+        let interrupted = match poll_fn(|cx| Poll::Ready(operation(cx))).await {
+            Poll::Pending => None,
+            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => Some(error),
+            Poll::Ready(result) => return result,
+        };
+
+        let mut settings = network_settings.map(|read| read()).transpose()?;
         let mut retries = 0;
+        if let Some(error) = interrupted {
+            if settings.map_or(0, |value| value.retry_count) == 0 {
+                return Err(error);
+            }
+            retries += 1;
+            settings = network_settings.map(|read| read()).transpose()?;
+        }
         loop {
-            let settings = network_settings.map(|read| read()).transpose()?;
             let timeout = if partial {
                 settings.map(|value| value.read_timeout)
             } else {
                 idle
             };
-            let read = reader.read_buf(buffer);
+            let read = poll_fn(&mut operation);
             let result = match timeout {
                 Some(timeout) => tokio::time::timeout(timeout, read).await.map_err(|_| {
                     io::Error::new(
@@ -364,6 +383,7 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
                         && retries < settings.map_or(0, |value| value.retry_count) =>
                 {
                     retries += 1;
+                    settings = network_settings.map(|read| read()).transpose()?;
                 }
                 result => return result,
             }

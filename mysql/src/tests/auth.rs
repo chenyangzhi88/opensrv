@@ -84,9 +84,14 @@ async fn original_sha2_switch_and_full_auth_keep_the_same_packet_charset() {
 
 #[tokio::test]
 async fn cleartext_full_auth_candidate_is_transient_and_nul_terminated() {
-    let (private, _) = rsa_authentication_keys();
+    let shim = auth_shim("caching_sha2_password", true);
     let decode = |response: &[u8], secure| {
-        decode_caching_sha2_full_auth(private.clone(), b"nonce", zeroize::Zeroizing::new(response.to_vec()), secure)
+        decode_caching_sha2_full_auth::<_, tokio::io::Sink>(
+            &shim,
+            b"nonce",
+            zeroize::Zeroizing::new(response.to_vec()),
+            secure,
+        )
     };
     let clear = decode(b"secret\0", true).await.unwrap();
     assert_eq!(clear.as_slice(), b"secret");
@@ -112,7 +117,8 @@ async fn rsa_full_auth_uses_oaep_and_removes_the_terminal_nul() {
     use rsa::rand_core::OsRng;
     use rsa::{Oaep, RsaPublicKey};
 
-    let (private, public_pem) = rsa_authentication_keys();
+    let shim = auth_shim("caching_sha2_password", true);
+    let (_, public_pem) = rsa_authentication_keys();
     let public = RsaPublicKey::from_public_key_pem(public_pem).unwrap();
     let salt = b"01234567890123456789";
     let mut wire_candidate = b"secret\0".to_vec();
@@ -122,7 +128,14 @@ async fn rsa_full_auth_uses_oaep_and_removes_the_terminal_nul() {
     let encrypted = public
         .encrypt(&mut OsRng, Oaep::new::<sha1::Sha1>(), &wire_candidate)
         .unwrap();
-    let clear = decode_caching_sha2_full_auth(private, salt, zeroize::Zeroizing::new(encrypted), false).await.unwrap();
+    let clear = decode_caching_sha2_full_auth::<_, tokio::io::Sink>(
+        &shim,
+        salt,
+        zeroize::Zeroizing::new(encrypted),
+        false,
+    )
+    .await
+    .unwrap();
     assert_eq!(clear.as_slice(), b"secret");
 }
 
@@ -578,11 +591,10 @@ async fn real_exchange_mfa_uses_two_02_challenges_and_independent_replies_withou
             shim.mfa = true;
             let calls = shim.authenticate_calls.clone();
             let results = shim.result_calls.clone();
-            let input = [
-                framed(previous.wrapping_add(2), b"second\0"),
-                framed(previous.wrapping_add(4), b"third\0"),
-            ]
-            .concat();
+            let first_proof = if initial { previous } else { previous.wrapping_add(2) };
+            let mut input = if initial { Vec::new() } else { framed(first_proof, b"first") };
+            input.extend(framed(first_proof.wrapping_add(2), b"second\0"));
+            input.extend(framed(first_proof.wrapping_add(4), b"third\0"));
             let mut output = Vec::new();
             let mut exchange = AsyncMysqlIntermediary {
                 client_capabilities: CapabilityFlags::CLIENT_PLUGIN_AUTH
@@ -607,7 +619,7 @@ async fn real_exchange_mfa_uses_two_02_challenges_and_independent_replies_withou
                 )
                 .await
                 .unwrap();
-            assert_eq!(outcome, (true, previous.wrapping_add(4), true));
+            assert_eq!(outcome, (true, first_proof.wrapping_add(4), true));
             assert_eq!(calls.load(Ordering::SeqCst), 3);
             assert_eq!(
                 results.load(Ordering::SeqCst),
@@ -622,11 +634,16 @@ async fn real_exchange_mfa_uses_two_02_challenges_and_independent_replies_withou
             assert_eq!(results.load(Ordering::SeqCst), 1);
             drop(exchange);
             let mut packets = PacketReader::new(output.as_slice());
+            if !initial {
+                let (seq, packet) = packets.next_async().await.unwrap().unwrap();
+                assert_eq!(seq, previous.wrapping_add(1));
+                assert_eq!(packet.as_ref(), b"\xfemysql_native_password\0original salt\0");
+            }
             let (seq, packet) = packets.next_async().await.unwrap().unwrap();
-            assert_eq!(seq, previous.wrapping_add(1));
+            assert_eq!(seq, first_proof.wrapping_add(1));
             assert_eq!(packet.as_ref(), b"\x02mysql_clear_password\0");
             let (seq, packet) = packets.next_async().await.unwrap().unwrap();
-            assert_eq!(seq, previous.wrapping_add(3));
+            assert_eq!(seq, first_proof.wrapping_add(3));
             assert_eq!(packet.as_ref(), b"\x02auth_test_plugin\0\x05");
             assert!(
                 packets.next_async().await.unwrap().is_none(),
@@ -715,22 +732,23 @@ async fn real_exchange_mfa_stops_at_each_failure_and_requires_the_actual_client_
     let mut shim = auth_shim("mysql_native_password", false);
     shim.mfa = true;
     let calls = shim.authenticate_calls.clone();
-    let mut exchange = auth_intermediary(shim, &[], false);
+    let switched = framed(2, b"first");
+    let mut exchange = auth_intermediary(shim, &switched, false);
     exchange.client_capabilities =
         CapabilityFlags::CLIENT_PLUGIN_AUTH | CapabilityFlags::MULTI_FACTOR_AUTHENTICATION;
-    assert!(
-        exchange
-            .authenticate_exchange(
-                b"mfa",
-                45,
-                false,
-                Some("mysql_native_password"),
-                b"salt",
-                (0, b"first")
-            )
-            .await
-            .is_err()
-    );
+    let error = exchange
+        .authenticate_exchange(
+            b"mfa",
+            45,
+            false,
+            Some("mysql_native_password"),
+            b"salt",
+            (0, b"first"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    assert_eq!(error.to_string(), "peer terminated next-factor authentication");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
@@ -823,7 +841,8 @@ async fn caching_sha2_exchange_has_distinct_fast_and_tls_full_paths() {
 
     let fast = auth_shim("caching_sha2_password", false);
     let fast_calls = Arc::clone(&fast.authenticate_calls);
-    let mut intermediary = auth_intermediary(fast, &[], false);
+    let input = framed(2, b"fast");
+    let mut intermediary = auth_intermediary(fast, &input, false);
     assert_eq!(
         intermediary
             .authenticate_exchange(
@@ -836,7 +855,7 @@ async fn caching_sha2_exchange_has_distinct_fast_and_tls_full_paths() {
             )
             .await
             .unwrap(),
-        (true, 1, true)
+        (true, 3, true)
     );
     assert_eq!(fast_calls.load(Ordering::Relaxed), 1);
 
@@ -863,7 +882,7 @@ async fn caching_sha2_exchange_has_distinct_fast_and_tls_full_paths() {
     let rejected = auth_shim("caching_sha2_password", false);
     let rejected_calls = Arc::clone(&rejected.authenticate_calls);
     let rejected_cleartext_calls = Arc::clone(&rejected.cleartext_calls);
-    let input = framed(2, b"wrong\0");
+    let input = [framed(2, b"wrong"), framed(4, b"wrong\0")].concat();
     let mut intermediary = auth_intermediary(rejected, &input, true);
     assert_eq!(
         intermediary
@@ -877,7 +896,7 @@ async fn caching_sha2_exchange_has_distinct_fast_and_tls_full_paths() {
             )
             .await
             .unwrap(),
-        (false, 2, true)
+        (false, 4, true)
     );
     assert_eq!(rejected_calls.load(Ordering::Relaxed), 1);
     assert_eq!(rejected_cleartext_calls.load(Ordering::Relaxed), 1);
@@ -885,7 +904,7 @@ async fn caching_sha2_exchange_has_distinct_fast_and_tls_full_paths() {
     let recovered = auth_shim("caching_sha2_password", false);
     let recovered_calls = Arc::clone(&recovered.authenticate_calls);
     let recovered_cleartext_calls = Arc::clone(&recovered.cleartext_calls);
-    let input = framed(2, b"secret\0");
+    let input = [framed(2, b"cache-miss"), framed(4, b"secret\0")].concat();
     let mut intermediary = auth_intermediary(recovered, &input, true);
     assert_eq!(
         intermediary
@@ -899,7 +918,7 @@ async fn caching_sha2_exchange_has_distinct_fast_and_tls_full_paths() {
             )
             .await
             .unwrap(),
-        (true, 2, true)
+        (true, 4, true)
     );
     assert_eq!(recovered_calls.load(Ordering::Relaxed), 1);
     assert_eq!(recovered_cleartext_calls.load(Ordering::Relaxed), 1);
@@ -907,7 +926,7 @@ async fn caching_sha2_exchange_has_distinct_fast_and_tls_full_paths() {
     let full = auth_shim("caching_sha2_password", true);
     let direct_calls = Arc::clone(&full.authenticate_calls);
     let cleartext_calls = Arc::clone(&full.cleartext_calls);
-    let input = framed(2, b"secret\0");
+    let input = [framed(2, b"cached-response"), framed(4, b"secret\0")].concat();
     let mut intermediary = auth_intermediary(full, &input, true);
     assert_eq!(
         intermediary
@@ -921,7 +940,7 @@ async fn caching_sha2_exchange_has_distinct_fast_and_tls_full_paths() {
             )
             .await
             .unwrap(),
-        (true, 2, true)
+        (true, 4, true)
     );
     assert_eq!(direct_calls.load(Ordering::Relaxed), 0);
     assert_eq!(cleartext_calls.load(Ordering::Relaxed), 1);
@@ -950,7 +969,7 @@ async fn sha256_tls_full_auth_accepts_cleartext() {
 }
 
 #[tokio::test]
-async fn real_sha2_rsa_full_auth_borrows_the_same_keys_only_for_reply_and_decryption() {
+async fn real_sha2_rsa_full_auth_uses_the_same_key_for_public_reply_and_decryption() {
     use rsa::pkcs8::DecodePublicKey;
     use rsa::rand_core::OsRng;
     use rsa::{Oaep, RsaPublicKey};
@@ -1023,8 +1042,8 @@ async fn real_sha2_rsa_full_auth_borrows_the_same_keys_only_for_reply_and_decryp
             );
             assert_eq!(
                 KEY_BORROWS.load(Ordering::Relaxed) - before,
-                1,
-                "only the real RSA branch borrows its one original key pair"
+                2,
+                "the auth descriptor and decryption borrow the original key pair"
             );
             assert_eq!(calls.load(Ordering::Relaxed), 1);
             drop(exchange);

@@ -2139,13 +2139,13 @@ where
 
         let initialization_error = self.shim.initialize_connection().await;
         let mut stmts: HashMap<u32, _> = HashMap::new();
+        let shutdown = self.shim.connection_shutdown();
+        tokio::pin!(shutdown);
         loop {
             self.reader
                 .set_max_allowed_packet(self.shim.max_allowed_packet());
             // An existing init-connect error owns its original first-command
             // response. Do not replace it with a new read-admission condition.
-            let shutdown = self.shim.connection_shutdown();
-            tokio::pin!(shutdown);
             if initialization_error.is_none() {
                 // A completed response has already been flushed. An existing
                 // shutdown owns this boundary before another read admission

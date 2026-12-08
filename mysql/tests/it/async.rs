@@ -704,7 +704,8 @@ async fn no_rows() {
                     colflags: myc::constants::ColumnFlags::empty(),
                     decimals: None,
                 }];
-                w.start(&cols[..]).await?.finish().await
+                let rows = w.start(&cols).await?;
+                rows.finish().await
             }
             .boxed()
         },
