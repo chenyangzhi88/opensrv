@@ -1280,6 +1280,8 @@ where
 
     /// Create a new server over two one-way channels and process client commands until the client
     /// disconnects or an error occurs, with config options.
+    #[cold]
+    #[inline(never)]
     pub async fn run_with_options(
         mut shim: B,
         input_stream: R,
@@ -1335,6 +1337,8 @@ where
         mi.run().await
     }
 
+    #[cold]
+    #[inline(never)]
     pub async fn init_before_ssl(
         shim: &mut B,
         input_stream: R,
@@ -1396,6 +1400,8 @@ where
         ).await
     }
 
+    #[cold]
+    #[inline(never)]
     async fn read_initial_handshake(
         config: &ServerHandshakeConfig,
         mut reader: PacketReader<R>,
@@ -1527,6 +1533,8 @@ where
         ))
     }
 
+    #[cold]
+    #[inline(never)]
     pub async fn init_after_ssl(
         &mut self,
         #[cfg(feature = "tls")] mut handshake: ClientHandshake,
@@ -2142,13 +2150,20 @@ where
 
     async fn run(mut self) -> Result<(), B::Error> {
         let result = Box::pin(self.run_commands()).await;
-        let cleanup = self.shim.on_disconnect().await;
+        let cleanup = self.disconnect().await;
         match result {
             Err(error) => Err(error),
             Ok(()) => cleanup,
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    async fn disconnect(&mut self) -> Result<(), B::Error> {
+        self.shim.on_disconnect().await
+    }
+
+    #[inline(never)]
     async fn run_commands(&mut self) -> Result<(), B::Error> {
         use crate::commands::Command;
 
@@ -2223,853 +2238,841 @@ where
                 self.writer.flush_all().await?;
                 break;
             }
-            let res = commands::parse(&packet);
-            match res {
-                Ok(cmd) => {
-                    let mut command_started = false;
-                    if !matches!(&cmd.1, Command::Query(_) | Command::Execute { .. }) {
-                        self.shim.on_command_received(packet[0])?;
-                        self.shim.on_command_begin(packet[0]).await?;
-                        command_started = true;
-                    }
-                    if let Some((kind, message)) = if command_started {
-                        self.shim.command_admission_error(packet[0]).await?
-                    } else {
-                        None
-                    } {
-                        writers::write_err(kind, message.as_bytes(), &mut self.writer).await?;
-                        if command_started {
-                            self.shim.on_command_finished(packet[0])?;
-                        }
-                        self.writer.flush_all().await?;
-                        continue;
-                    }
-                    match cmd.1 {
-                        Command::Query(q) => {
-                            if q.len() > self.shim.max_allowed_packet() {
-                                writers::write_err(
-                                    ErrorKind::ER_NET_PACKET_TOO_LARGE,
-                                    b"Got a packet bigger than 'max_allowed_packet' bytes",
-                                    &mut self.writer,
-                                )
-                                .await?;
-                                self.writer.flush_all().await?;
-                                continue;
-                            }
-                            let named = self
-                                .client_capabilities
-                                .contains(CapabilityFlags::CLIENT_QUERY_ATTRIBUTES);
-                            let admission = if named {
-                                Some(self.shim.query_attributes_admission().ok_or_else(|| {
-                                    io::Error::new(
-                                        io::ErrorKind::Unsupported,
-                                        "query-attributes allocation issuer is not installed",
-                                    )
-                                })?)
-                            } else {
-                                None
-                            };
-                            let mut bindings = match ParamParser::query(q, named, admission)
-                                .parse_bindings()
-                            {
-                                Ok(bindings) => bindings,
-                                Err(error) => {
-                                    if let Some(kind) = error.error_kind() {
-                                        writers::write_err(kind, error.message(), &mut self.writer)
-                                            .await?;
-                                        self.writer.flush_all().await?;
-                                        continue;
-                                    }
-                                    return Err(error.into_io().into());
-                                }
-                            };
-                            if named {
-                                bindings.retain_packet(
-                                    packet.owned_range(packet.len() - q.len()..packet.len())?,
-                                );
-                            }
-                            self.shim.on_command_received(packet[0])?;
-                            self.shim.on_command_begin(packet[0]).await?;
-                            command_started = true;
-                            if let Some((kind, message)) =
-                                self.shim.command_admission_error(packet[0]).await?
-                            {
-                                writers::write_err(kind, message.as_bytes(), &mut self.writer)
-                                    .await?;
-                                self.shim.on_command_finished(packet[0])?;
-                                self.writer.flush_all().await?;
-                                continue;
-                            }
-                            let q = bindings.suffix();
-                            let results = QueryResultWriter::new(
-                                &mut self.writer,
-                                false,
-                                self.client_capabilities,
-                            );
-                            let preflight = self.shim.preflight_local_infile_with_bindings(
-                                &bindings,
-                                self.client_capabilities
-                                    .contains(CapabilityFlags::CLIENT_LOCAL_FILES),
-                                results,
-                            );
-                            let admission = match poll_command_response(
-                                &mut self.reader,
-                                preflight,
-                                "peer terminated connection while query was running",
-                            )
-                            .await
-                            {
-                                CommandResponseOutcome::Completed(result) => result?,
-                                CommandResponseOutcome::Peer(error) => {
-                                    self.shim.on_query_cancelled().await?;
-                                    return Err(error.into());
-                                }
-                            };
-                            match admission {
-                                LocalInfilePreflight::Request { filename, results } => {
-                                    results.writer.write_all(&[0xfb])?;
-                                    results.writer.write_all(&filename)?;
-                                    results.writer.end_packet().await?;
-                                    results.writer.flush_all().await?;
-                                    // The request and upload share one NET exchange. Use
-                                    // the counters actually emitted by this same writer,
-                                    // including a fragmented filename/compressed flush.
-                                    let mut expected_local_infile_seq = results.writer.sequence();
-                                    self.reader.set_compressed_sequence(
-                                        results.writer.compressed_sequence(),
-                                    );
-                                    let max_allowed_packet = self.shim.max_allowed_packet();
-                                    let mut received = 0usize;
-                                    let mut exceeds_limit = false;
-                                    let mut last_local_infile_seq;
-                                    // An oversized LOCAL INFILE transfer is recoverable only after
-                                    // consuming its terminating empty packet. Individual protocol
-                                    // frames remain bounded by MySQL's 24-bit packet format while
-                                    // the aggregate uses max_allowed_packet below.
-                                    self.reader
-                                        .set_max_allowed_packet(max_allowed_packet.max(U24_MAX));
-                                    loop {
-                                        let next_packet = self
-                                            .reader
-                                            .next_async_in_exchange_with_idle(
-                                                expected_local_infile_seq,
-                                                self.reader.network_read_timeout()?,
-                                            )
-                                            .await;
-                                        let (packet_seq, packet) = match next_packet {
-                                            Ok(Some(packet)) => packet,
-                                            Ok(None) => {
-                                                self.reader
-                                                    .set_max_allowed_packet(max_allowed_packet);
-                                                self.shim.on_local_infile_abort().await?;
-                                                return Err(io::Error::new(
-                                                io::ErrorKind::ConnectionAborted,
-                                                "peer terminated connection during LOCAL INFILE",
-                                            )
-                                            .into());
-                                            }
-                                            Err(error) => {
-                                                self.reader
-                                                    .set_max_allowed_packet(max_allowed_packet);
-                                                self.shim.on_local_infile_abort().await?;
-                                                return Err(error.into());
-                                            }
-                                        };
-                                        last_local_infile_seq = packet_seq;
-                                        expected_local_infile_seq = packet_seq.wrapping_add(1);
-                                        if packet.is_empty() {
-                                            break;
-                                        }
-                                        match received.checked_add(packet.len()) {
-                                            Some(total) => {
-                                                received = total;
-                                                exceeds_limit |= received > max_allowed_packet;
-                                            }
-                                            None => exceeds_limit = true,
-                                        }
-                                        if !exceeds_limit {
-                                            if let Err(error) =
-                                                self.shim.on_local_infile_data(&packet).await
-                                            {
-                                                self.reader
-                                                    .set_max_allowed_packet(max_allowed_packet);
-                                                self.shim.on_local_infile_abort().await?;
-                                                return Err(error);
-                                            }
-                                        }
-                                    }
-                                    self.reader.set_max_allowed_packet(max_allowed_packet);
-                                    results
-                                        .writer
-                                        .set_seq(last_local_infile_seq.wrapping_add(1));
-                                    results
-                                        .writer
-                                        .set_compressed_sequence(self.reader.compressed_sequence());
-                                    if exceeds_limit {
-                                        self.shim.on_local_infile_abort().await?;
-                                        results
-                                            .error(
-                                                ErrorKind::ER_NET_PACKET_TOO_LARGE,
-                                                b"LOAD DATA LOCAL exceeds max_allowed_packet",
-                                            )
-                                            .await?;
-                                    } else {
-                                        let finish = self.shim.on_local_infile_end(results);
-                                        match poll_command_response(
-                                            &mut self.reader,
-                                            finish,
-                                            "peer terminated connection while query was running",
-                                        )
-                                        .await
-                                        {
-                                            CommandResponseOutcome::Completed(result) => result?,
-                                            CommandResponseOutcome::Peer(error) => {
-                                                self.shim.on_query_cancelled().await?;
-                                                return Err(error.into());
-                                            }
-                                        }
-                                    }
-                                    self.shim.on_query_finished().await?;
-                                    command_started = false;
-                                }
-                                LocalInfilePreflight::Completed => {
-                                    self.shim.on_query_finished().await?;
-                                    command_started = false;
-                                }
-                                LocalInfilePreflight::Continue(results)
-                                    if !self.process_use_statement_on_query
-                                        && !named
-                                        && (q.starts_with(b"USE ") || q.starts_with(b"use ")) =>
-                                {
-                                    drop(results);
-                                    let w = InitWriter {
-                                        client_capabilities: self.client_capabilities,
-                                        writer: &mut self.writer,
-                                    };
-                                    let schema = ::std::str::from_utf8(&q[b"USE ".len()..])
-                                        .map_err(|e| {
-                                            io::Error::new(io::ErrorKind::InvalidData, e)
-                                        })?;
-                                    let schema =
-                                        schema.trim().trim_end_matches(';').trim_matches('`');
-                                    self.shim.on_init(schema.as_bytes(), w).await?;
-                                }
-                                LocalInfilePreflight::Continue(results) => {
-                                    let query = async {
-                                        if named {
-                                            self.shim.on_query_bindings(bindings, results).await
-                                        } else {
-                                            self.shim.on_query(q, results).await
-                                        }
-                                    };
-                                    let outcome = poll_command_response(
-                                        &mut self.reader,
-                                        query,
-                                        "peer terminated connection while query was running",
-                                    )
-                                    .await;
-                                    match outcome {
-                                        CommandResponseOutcome::Completed(result) => {
-                                            self.shim.on_query_finished().await?;
-                                            command_started = false;
-                                            result?;
-                                        }
-                                        CommandResponseOutcome::Peer(error) => {
-                                            self.shim.on_query_cancelled().await?;
-                                            return Err(error.into());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Command::Prepare(q) => {
-                            let w = StatementMetaWriter {
-                                writer: &mut self.writer,
-                                stmts: &mut stmts,
-                                client_capabilities: self.client_capabilities,
-                            };
-
-                            self.shim.on_prepare(q, w).await?;
-                        }
-                        Command::CreateDatabase(_) | Command::DropDatabase(_) => {
-                            // COM_CREATE_DB/COM_DROP_DB were removed from the
-                            // modern server command API. MySQL 8 parses their
-                            // command bytes but answers 1047 rather than
-                            // translating them into SQL DDL.
-                            writers::write_err(
-                                ErrorKind::ER_UNKNOWN_COM_ERROR,
-                                b"Unknown command",
-                                &mut self.writer,
-                            )
-                            .await?;
-                        }
-                        Command::Refresh(flags) => {
-                            if let Some(query) = mysql_refresh_query(flags) {
-                                self.run_query_until_disconnect(
-                                    format!("{query} /* COM_REFRESH */").as_bytes(),
-                                    false,
-                                )
-                                .await?;
-                                command_started = false;
-                            } else {
-                                writers::write_err(
-                                    ErrorKind::ER_WRONG_ARGUMENTS,
-                                    b"invalid COM_REFRESH flags",
-                                    &mut self.writer,
-                                )
-                                .await?;
-                            }
-                        }
-                        Command::Statistics => {
-                            if let Some((kind, message)) =
-                                self.shim.statistics_command_error().await
-                            {
-                                writers::write_err(kind, message.as_bytes(), &mut self.writer)
-                                    .await?;
-                            } else {
-                                self.shim
-                                    .on_statistics(StatisticsWriter {
-                                        writer: &mut self.writer,
-                                    })
-                                    .await?;
-                            }
-                        }
-                        Command::ProcessInfo => {
-                            let outcome = {
-                                let results = QueryResultWriter::new(
-                                    &mut self.writer,
-                                    false,
-                                    self.client_capabilities,
-                                );
-                                poll_command_response(
-                                    &mut self.reader,
-                                    self.shim.on_process_info(results),
-                                    "peer terminated connection while process information was running",
-                                ).await
-                            };
-                            match outcome {
-                                CommandResponseOutcome::Completed(result) => result?,
-                                CommandResponseOutcome::Peer(error) => {
-                                    self.shim.on_query_cancelled().await?;
-                                    return Err(error.into());
-                                }
-                            }
-                        }
-                        Command::ProcessKill(connection_id) => {
-                            self.run_query_until_disconnect(
-                                format!("KILL CONNECTION {connection_id}").as_bytes(),
-                                false,
-                            )
-                            .await?;
-                            command_started = false;
-                        }
-                        Command::SetOption(option) => {
-                            match option {
-                                0 => self
-                                    .client_capabilities
-                                    .insert(CapabilityFlags::CLIENT_MULTI_STATEMENTS),
-                                1 => self
-                                    .client_capabilities
-                                    .remove(CapabilityFlags::CLIENT_MULTI_STATEMENTS),
-                                _ => {
-                                    writers::write_err(
-                                        ErrorKind::ER_UNKNOWN_COM_ERROR,
-                                        b"Unknown command",
-                                        &mut self.writer,
-                                    )
-                                    .await?;
-                                    self.shim.on_command_finished(packet[0])?;
-                                    self.writer.flush_all().await?;
-                                    continue;
-                                }
-                            }
-                            self.shim
-                                .on_client_capabilities_changed(self.client_capabilities);
-                            let status = self.shim.status_flags();
-                            if self
-                                .client_capabilities
-                                .contains(CapabilityFlags::CLIENT_DEPRECATE_EOF)
-                            {
-                                writers::write_ok_packet(
-                                    &mut self.writer,
-                                    self.client_capabilities,
-                                    OkResponse {
-                                        header: 0xfe,
-                                        status_flags: status,
-                                        ..OkResponse::default()
-                                    },
-                                )
-                                .await?;
-                            } else {
-                                writers::write_eof_packet(&mut self.writer, status, 0).await?;
-                            }
-                        }
-                        Command::Shutdown => {
-                            writers::write_err(
-                                ErrorKind::ER_SPECIFIC_ACCESS_DENIED_ERROR,
-                                b"Access denied; administrative privilege required",
-                                &mut self.writer,
-                            )
-                            .await?;
-                        }
-                        Command::Debug => {
-                            // The backend's command gate has already checked
-                            // the actual session. Native COM_DEBUG uses my_eof;
-                            // it does not expose an internal dump over the wire.
-                            let status = self.shim.status_flags();
-                            if self
-                                .client_capabilities
-                                .contains(CapabilityFlags::CLIENT_DEPRECATE_EOF)
-                            {
-                                writers::write_ok_packet(
-                                    &mut self.writer,
-                                    self.client_capabilities,
-                                    OkResponse {
-                                        header: 0xfe,
-                                        status_flags: status,
-                                        ..OkResponse::default()
-                                    },
-                                )
-                                .await?;
-                            } else {
-                                writers::write_eof_packet(&mut self.writer, status, 0).await?;
-                            }
-                        }
-                        Command::TableDump(_) => {
-                            writers::write_err(
-                                ErrorKind::ER_NOT_SUPPORTED_YET,
-                                b"COM_TABLE_DUMP is not supported",
-                                &mut self.writer,
-                            )
-                            .await?;
-                        }
-                        Command::Execute {
-                            stmt,
-                            flags,
-                            params,
-                        } => {
-                            let Some(state) = stmts.get_mut(&stmt) else {
-                                self.shim.on_command_received(packet[0])?;
-                                self.shim.on_command_begin(packet[0]).await?;
-                                if let Some((kind, message)) =
-                                    self.shim.command_admission_error(packet[0]).await?
-                                {
-                                    writers::write_err(kind, message.as_bytes(), &mut self.writer)
-                                        .await?;
-                                    self.shim.on_command_finished(packet[0])?;
-                                    self.writer.flush_all().await?;
-                                    continue;
-                                }
-                                let message = format!(
-                                    "Unknown prepared statement handler ({stmt}) given to mysql_stmt_precheck"
-                                );
-                                writers::write_err(
-                                    ErrorKind::ER_UNKNOWN_STMT_HANDLER,
-                                    message.as_bytes(),
-                                    &mut self.writer,
-                                )
-                                .await?;
-                                self.shim.on_command_finished(packet[0])?;
-                                self.writer.flush_all().await?;
-                                continue;
-                            };
-                            // The command packet owns the bytes through execution,
-                            // including while the reader checks the next packet.
-                            let named = self
-                                .client_capabilities
-                                .contains(CapabilityFlags::CLIENT_QUERY_ATTRIBUTES);
-                            let parameter_owner = if named {
-                                Some(
-                                    packet
-                                        .owned_range(packet.len() - params.len()..packet.len())?,
-                                )
-                            } else {
-                                None
-                            };
-                            let admission = if named {
-                                Some(self.shim.query_attributes_admission().ok_or_else(|| {
-                                    io::Error::new(
-                                        io::ErrorKind::Unsupported,
-                                        "query-attributes allocation issuer is not installed",
-                                    )
-                                })?)
-                            } else {
-                                None
-                            };
-                            self.run_execute_until_disconnect(
-                                stmt,
-                                params,
-                                parameter_owner,
-                                state,
-                                flags,
-                                admission,
-                                &mut command_started,
-                            )
-                            .await?;
-                        }
-                        Command::SendLongData { stmt, param, data } => {
-                            let Some(state) = stmts.get_mut(&stmt) else {
-                                // SEND_LONG_DATA never acknowledges even an
-                                // unknown handler. A stray ERR would become the
-                                // next real command's response.
-                                self.shim.on_command_finished(packet[0])?;
-                                continue;
-                            };
-                            if param >= state.params {
-                                state.long_data_error = Some(ErrorKind::ER_WRONG_ARGUMENTS);
-                                self.shim.on_command_finished(packet[0])?;
-                                continue;
-                            }
-                            let mut pending = LongData::default();
-                            let (value, is_new) = match state.long_data.get_mut(&param) {
-                                Some(value) => (value, false),
-                                None => (&mut pending, true),
-                            };
-                            let admission = self.shim.wire_allocation_admission();
-                            if value.append(data, self.shim.max_allowed_packet(), admission.as_ref()).is_err() {
-                                // There is no response to SEND_LONG_DATA. Surface the error on EXECUTE.
-                                state.long_data_error = Some(ErrorKind::ER_UNKNOWN_ERROR);
-                                self.shim.on_command_finished(packet[0])?;
-                                continue;
-                            }
-                            if is_new {
-                                state.long_data.insert(param, pending);
-                            }
-                        }
-                        Command::Close(stmt) => {
-                            self.shim.on_close(stmt).await;
-                            stmts.remove(&stmt);
-                            // NOTE: spec dictates no response from server
-                        }
-                        Command::ResetStatement(stmt) => {
-                            if let Some(state) = stmts.get_mut(&stmt) {
-                                state.long_data.clear();
-                                state.long_data_error = None;
-                                self.shim.on_reset_statement(stmt).await?;
-                                writers::write_ok_packet(
-                                    &mut self.writer,
-                                    self.client_capabilities,
-                                    OkResponse {
-                                        status_flags: self.shim.status_flags(),
-                                        ..OkResponse::default()
-                                    },
-                                )
-                                .await?;
-                            } else {
-                                writers::write_err(
-                                    ErrorKind::ER_UNKNOWN_STMT_HANDLER,
-                                    b"unknown prepared statement",
-                                    &mut self.writer,
-                                )
-                                .await?;
-                            }
-                        }
-                        Command::Fetch { stmt, rows } => {
-                            let writer = QueryResultWriter::new(
-                                &mut self.writer,
-                                true,
-                                self.client_capabilities,
-                            );
-                            self.shim.on_fetch(stmt, rows, writer).await?;
-                        }
-                        Command::ResetConnection => {
-                            stmts.clear();
-                            self.shim.on_reset_connection().await?;
-                            writers::write_ok_packet(
-                                &mut self.writer,
-                                self.client_capabilities,
-                                OkResponse {
-                                    status_flags: self.shim.status_flags(),
-                                    ..OkResponse::default()
-                                },
-                            )
-                            .await?;
-                        }
-                        Command::ChangeUser(payload) => {
-                            stmts.clear();
-                            if let Some((code, state, message)) =
-                                self.shim.on_change_user_begin().await?
-                            {
-                                writers::write_err_raw(
-                                    code,
-                                    &state,
-                                    message.as_bytes(),
-                                    &mut self.writer,
-                                )
-                                .await?;
-                                self.shim.on_command_finished(packet[0])?;
-                                self.writer.flush_all().await?;
-                                break;
-                            }
-                            let request =
-                                match parse_change_user_native(payload, self.client_capabilities) {
-                                    Ok(request) => request,
-                                    Err((_error, first_error)) => {
-                                        let (kind, message) = match first_error {
-                                            Some(kind) => (kind, "Unknown command".to_owned()),
-                                            None => (
-                                                ErrorKind::ER_ACCESS_DENIED_CHANGE_USER_ERROR,
-                                                self.shim.authentication_error_message(
-                                                    &[],
-                                                    0,
-                                                    false,
-                                                    &[],
-                                                ),
-                                            ),
-                                        };
-                                        self.shim.on_change_user_error(
-                                            kind as u16,
-                                            *kind.sqlstate(),
-                                            &message,
-                                        );
-                                        let (code, state, message) = self
-                                            .shim
-                                            .authentication_error_response()
-                                            .unwrap_or((kind as u16, *kind.sqlstate(), message));
-                                        writers::write_err_raw(
-                                            code,
-                                            &state,
-                                            message.as_bytes(),
-                                            &mut self.writer,
-                                        )
-                                        .await?;
-                                        self.shim.on_command_finished(packet[0])?;
-                                        self.writer.flush_all().await?;
-                                        break;
-                                    }
-                                };
-                            // Validate the packet's charset with the same backend initializer
-                            // policy as initial authentication, before selecting a plugin.
-                            // The live connection's visible charset is not changed here.
-                            let client_collation = myc::collations::Collation::resolve(
-                                myc::collations::CollationId::from(request.character_set),
-                            );
-                            if let Some((kind, message)) = self.shim.client_collation_error(
-                                request.character_set,
-                                client_collation.charset,
-                                client_collation.collation,
-                            ) {
-                                self.shim.on_change_user_error(
-                                    kind as u16,
-                                    *kind.sqlstate(),
-                                    &message,
-                                );
-                                let (code, state, message) = self
-                                    .shim
-                                    .authentication_error_response()
-                                    .unwrap_or((kind as u16, *kind.sqlstate(), message));
-                                writers::write_err_raw(
-                                    code,
-                                    &state,
-                                    message.as_bytes(),
-                                    &mut self.writer,
-                                )
-                                .await?;
-                                self.shim.on_command_finished(packet[0])?;
-                                self.writer.flush_all().await?;
-                                break;
-                            }
-                            let salt = self.shim.change_user_salt();
-                            let exchange = self
-                                .authenticate_exchange(
-                                    request.username,
-                                    request.character_set,
-                                    false,
-                                    request.plugin,
-                                    &salt,
-                                    (seq, request.auth_data),
-                                )
-                                .await;
-                            let (authenticated, auth_seq, used_password) = match exchange {
-                                Ok(result) => result,
-                                Err(error) => {
-                                    self.apply_authentication_result(
-                                        request.username,
-                                        request.character_set,
-                                        false,
-                                        false,
-                                    )
-                                    .await;
-                                    return Err(error);
-                                }
-                            };
-                            let authenticated = self
-                                .apply_authentication_result(
-                                    request.username,
-                                    request.character_set,
-                                    false,
-                                    authenticated,
-                                )
-                                .await;
-                            self.writer.set_seq(auth_seq.wrapping_add(1));
-                            if !authenticated {
-                                let password_marker =
-                                    if used_password { &[1][..] } else { &[][..] };
-                                let message = self.shim.authentication_error_message(
-                                    request.username,
-                                    request.character_set,
-                                    false,
-                                    password_marker,
-                                );
-                                if let Some((code, state, first_message)) =
-                                    self.shim.authentication_error_response()
-                                {
-                                    writers::write_err_raw(
-                                        code,
-                                        &state,
-                                        first_message.as_bytes(),
-                                        &mut self.writer,
-                                    )
-                                    .await?;
-                                } else {
-                                    let kind = ErrorKind::ER_ACCESS_DENIED_CHANGE_USER_ERROR;
-                                    self.shim.on_change_user_error(
-                                        kind as u16,
-                                        *kind.sqlstate(),
-                                        &message,
-                                    );
-                                    let (code, state, message) = self
-                                        .shim
-                                        .authentication_error_response()
-                                        .unwrap_or((kind as u16, *kind.sqlstate(), message));
-                                    writers::write_err_raw(
-                                        code,
-                                        &state,
-                                        message.as_bytes(),
-                                        &mut self.writer,
-                                    )
-                                    .await?;
-                                }
-                                self.shim.on_command_finished(packet[0])?;
-                                self.writer.flush_all().await?;
-                                break;
-                            }
-                            if let Some((kind, message)) = self
-                                .shim
-                                .on_change_user(
-                                    request.username,
-                                    request.database,
-                                    request.character_set,
-                                )
-                                .await?
-                            {
-                                // The real install producer may already have published
-                                // first DA. Only a backend without it receives this
-                                // original transport failure publication.
-                                let first = self.shim.authentication_error_response();
-                                if first.is_none() {
-                                    self.shim.on_change_user_error(
-                                        kind as u16,
-                                        *kind.sqlstate(),
-                                        &message,
-                                    );
-                                }
-                                let (code, state, message) = first
-                                    .or_else(|| self.shim.authentication_error_response())
-                                    .unwrap_or((kind as u16, *kind.sqlstate(), message));
-                                writers::write_err_raw(
-                                    code,
-                                    &state,
-                                    message.as_bytes(),
-                                    &mut self.writer,
-                                )
-                                .await?;
-                                self.shim.on_command_finished(packet[0])?;
-                                self.writer.flush_all().await?;
-                                break;
-                            } else {
-                                self.shim
-                                    .on_change_user_connection_attrs(request.connection_attrs)?;
-                                writers::write_ok_packet(
-                                    &mut self.writer,
-                                    self.client_capabilities,
-                                    OkResponse {
-                                        status_flags: self.shim.status_flags(),
-                                        ..OkResponse::default()
-                                    },
-                                )
-                                .await?;
-                            }
-                        }
-                        Command::ListFields(payload) => {
-                            let w = QueryResultWriter::new(
-                                &mut self.writer,
-                                false,
-                                self.client_capabilities,
-                            );
-                            self.shim.on_list_fields(payload, w).await?;
-                        }
-                        Command::Init(schema) => {
-                            let w = InitWriter {
-                                client_capabilities: self.client_capabilities,
-                                writer: &mut self.writer,
-                            };
-                            self.shim.on_init(schema, w).await?;
-                        }
-                        Command::Ping => {
-                            writers::write_ok_packet(
-                                &mut self.writer,
-                                self.client_capabilities,
-                                OkResponse {
-                                    status_flags: self.shim.status_flags(),
-                                    ..OkResponse::default()
-                                },
-                            )
-                            .await?;
-                        }
-                        Command::Unknown(command) => {
-                            writers::write_err(
-                                ErrorKind::ER_UNKNOWN_COM_ERROR,
-                                format!("unknown command {command}").as_bytes(),
-                                &mut self.writer,
-                            )
-                            .await?;
-                        }
-                        Command::Quit => {
-                            self.shim.on_command_finished(packet[0])?;
-                            break;
-                        }
-                    }
-                    if command_started {
-                        self.shim.on_command_finished(packet[0])?;
-                    }
-                    self.writer.flush_all().await?;
+            match commands::parse(&packet) {
+                Ok((
+                    _,
+                    Command::Execute {
+                        stmt,
+                        flags,
+                        params,
+                        ..
+                    },
+                )) => {
+                    self.dispatch_execute(&packet, &mut stmts, stmt, flags, params)
+                        .await?;
                 }
-                Err(_) => {
-                    // Native get_command treats an empty packet as COM_SLEEP,
-                    // which dispatches and rejects it, unlike malformed fields.
-                    if packet.is_empty() {
-                        self.shim.on_command_received(0)?;
-                        self.shim.on_command_begin(0).await?;
-                        if let Some((kind, message)) = self.shim.command_admission_error(0).await? {
-                            writers::write_err(kind, message.as_bytes(), &mut self.writer).await?;
-                            self.shim.on_command_finished(0)?;
-                            self.writer.flush_all().await?;
-                            continue;
-                        }
+                Ok((_, Command::Query(query))) => self.dispatch_query(&packet, query).await?,
+                Ok((_, command)) => {
+                    if !Box::pin(self.dispatch_cold_command(seq, packet[0], command, &mut stmts))
+                        .await?
+                    {
+                        break;
                     }
-                    let bind_command = matches!(packet.first(), Some(0x03 | 0x17));
-                    writers::write_err(
-                        if bind_command {
-                            ErrorKind::ER_MALFORMED_PACKET
-                        } else {
-                            ErrorKind::ER_UNKNOWN_COM_ERROR
-                        },
-                        if bind_command {
-                            &b"Malformed communication packet."[..]
-                        } else {
-                            &b"malformed command packet"[..]
-                        },
-                        &mut self.writer,
-                    )
-                    .await?;
-                    if packet.is_empty() {
-                        self.shim.on_command_finished(0)?;
-                    }
+                }
+                Err(_) => Box::pin(self.reject_malformed_command(&packet)).await?,
+            }
+        }
+        Ok(())
+    }
+
+    async fn dispatch_query(&mut self, packet: &Packet, q: &[u8]) -> Result<(), B::Error> {
+        let mut command_started;
+        if q.len() > self.shim.max_allowed_packet() {
+            writers::write_err(
+                ErrorKind::ER_NET_PACKET_TOO_LARGE,
+                b"Got a packet bigger than 'max_allowed_packet' bytes",
+                &mut self.writer,
+            )
+            .await?;
+            self.writer.flush_all().await?;
+            return Ok(());
+        }
+        let named = self
+            .client_capabilities
+            .contains(CapabilityFlags::CLIENT_QUERY_ATTRIBUTES);
+        let admission = if named {
+            Some(self.shim.query_attributes_admission().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "query-attributes allocation issuer is not installed",
+                )
+            })?)
+        } else {
+            None
+        };
+        let mut bindings = match ParamParser::query(q, named, admission).parse_bindings() {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                if let Some(kind) = error.error_kind() {
+                    writers::write_err(kind, error.message(), &mut self.writer).await?;
                     self.writer.flush_all().await?;
+                    return Ok(());
+                }
+                return Err(error.into_io().into());
+            }
+        };
+        if named {
+            bindings.retain_packet(packet.owned_range(packet.len() - q.len()..packet.len())?);
+        }
+        self.shim.on_command_received(packet[0])?;
+        self.shim.on_command_begin(packet[0]).await?;
+        command_started = true;
+        if let Some((kind, message)) = self.shim.command_admission_error(packet[0]).await? {
+            writers::write_err(kind, message.as_bytes(), &mut self.writer).await?;
+            self.shim.on_command_finished(packet[0])?;
+            self.writer.flush_all().await?;
+            return Ok(());
+        }
+        let q = bindings.suffix();
+        let results = QueryResultWriter::new(&mut self.writer, false, self.client_capabilities);
+        let preflight = self.shim.preflight_local_infile_with_bindings(
+            &bindings,
+            self.client_capabilities
+                .contains(CapabilityFlags::CLIENT_LOCAL_FILES),
+            results,
+        );
+        let admission = match poll_command_response(
+            &mut self.reader,
+            preflight,
+            "peer terminated connection while query was running",
+        )
+        .await
+        {
+            CommandResponseOutcome::Completed(result) => result?,
+            CommandResponseOutcome::Peer(error) => {
+                self.shim.on_query_cancelled().await?;
+                return Err(error.into());
+            }
+        };
+        match admission {
+            LocalInfilePreflight::Request { filename, results } => {
+                Box::pin(Self::receive_local_infile(
+                    &mut self.shim,
+                    &mut self.reader,
+                    &filename,
+                    results,
+                ))
+                .await?;
+                command_started = false;
+            }
+            LocalInfilePreflight::Completed => {
+                self.shim.on_query_finished().await?;
+                command_started = false;
+            }
+            LocalInfilePreflight::Continue(results)
+                if !self.process_use_statement_on_query
+                    && !named
+                    && (q.starts_with(b"USE ") || q.starts_with(b"use ")) =>
+            {
+                drop(results);
+                self.dispatch_use_query(q).await?;
+            }
+            LocalInfilePreflight::Continue(results) => {
+                let query = async {
+                    if named {
+                        self.shim.on_query_bindings(bindings, results).await
+                    } else {
+                        self.shim.on_query(q, results).await
+                    }
+                };
+                let outcome = poll_command_response(
+                    &mut self.reader,
+                    query,
+                    "peer terminated connection while query was running",
+                )
+                .await;
+                match outcome {
+                    CommandResponseOutcome::Completed(result) => {
+                        self.shim.on_query_finished().await?;
+                        command_started = false;
+                        result?;
+                    }
+                    CommandResponseOutcome::Peer(error) => {
+                        self.shim.on_query_cancelled().await?;
+                        return Err(error.into());
+                    }
                 }
             }
         }
+        if command_started {
+            self.shim.on_command_finished(packet[0])?;
+        }
+        self.writer.flush_all().await?;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    async fn dispatch_use_query(&mut self, q: &[u8]) -> Result<(), B::Error> {
+        let w = InitWriter {
+            client_capabilities: self.client_capabilities,
+            writer: &mut self.writer,
+        };
+        let schema = ::std::str::from_utf8(&q[b"USE ".len()..])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let schema = schema.trim().trim_end_matches(';').trim_matches('`');
+        self.shim.on_init(schema.as_bytes(), w).await?;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    async fn receive_local_infile(
+        shim: &mut B,
+        reader: &mut PacketReader<R>,
+        filename: &[u8],
+        results: QueryResultWriter<'_, W>,
+    ) -> Result<(), B::Error> {
+        results.writer.write_all(&[0xfb])?;
+        results.writer.write_all(filename)?;
+        results.writer.end_packet().await?;
+        results.writer.flush_all().await?;
+        // The request and upload share one NET exchange. Use
+        // the counters actually emitted by this same writer,
+        // including a fragmented filename/compressed flush.
+        let mut expected_local_infile_seq = results.writer.sequence();
+        reader.set_compressed_sequence(results.writer.compressed_sequence());
+        let max_allowed_packet = shim.max_allowed_packet();
+        let mut received = 0usize;
+        let mut exceeds_limit = false;
+        let mut last_local_infile_seq;
+        // An oversized LOCAL INFILE transfer is recoverable only after
+        // consuming its terminating empty packet. Individual protocol
+        // frames remain bounded by MySQL's 24-bit packet format while
+        // the aggregate uses max_allowed_packet below.
+        reader.set_max_allowed_packet(max_allowed_packet.max(U24_MAX));
+        loop {
+            let next_packet = reader
+                .next_async_in_exchange_with_idle(
+                    expected_local_infile_seq,
+                    reader.network_read_timeout()?,
+                )
+                .await;
+            let (packet_seq, packet) = match next_packet {
+                Ok(Some(packet)) => packet,
+                Ok(None) => {
+                    reader.set_max_allowed_packet(max_allowed_packet);
+                    shim.on_local_infile_abort().await?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "peer terminated connection during LOCAL INFILE",
+                    )
+                    .into());
+                }
+                Err(error) => {
+                    reader.set_max_allowed_packet(max_allowed_packet);
+                    shim.on_local_infile_abort().await?;
+                    return Err(error.into());
+                }
+            };
+            last_local_infile_seq = packet_seq;
+            expected_local_infile_seq = packet_seq.wrapping_add(1);
+            if packet.is_empty() {
+                break;
+            }
+            match received.checked_add(packet.len()) {
+                Some(total) => {
+                    received = total;
+                    exceeds_limit |= received > max_allowed_packet;
+                }
+                None => exceeds_limit = true,
+            }
+            if !exceeds_limit {
+                if let Err(error) = shim.on_local_infile_data(&packet).await {
+                    reader.set_max_allowed_packet(max_allowed_packet);
+                    shim.on_local_infile_abort().await?;
+                    return Err(error);
+                }
+            }
+        }
+        reader.set_max_allowed_packet(max_allowed_packet);
+        results
+            .writer
+            .set_seq(last_local_infile_seq.wrapping_add(1));
+        results
+            .writer
+            .set_compressed_sequence(reader.compressed_sequence());
+        if exceeds_limit {
+            shim.on_local_infile_abort().await?;
+            results
+                .error(
+                    ErrorKind::ER_NET_PACKET_TOO_LARGE,
+                    b"LOAD DATA LOCAL exceeds max_allowed_packet",
+                )
+                .await?;
+        } else {
+            let finish = shim.on_local_infile_end(results);
+            match poll_command_response(
+                reader,
+                finish,
+                "peer terminated connection while query was running",
+            )
+            .await
+            {
+                CommandResponseOutcome::Completed(result) => result?,
+                CommandResponseOutcome::Peer(error) => {
+                    shim.on_query_cancelled().await?;
+                    return Err(error.into());
+                }
+            }
+        }
+        shim.on_query_finished().await?;
+        Ok(())
+    }
+
+    async fn dispatch_execute(
+        &mut self,
+        packet: &Packet,
+        stmts: &mut HashMap<u32, StatementData>,
+        stmt: u32,
+        flags: u8,
+        params: &[u8],
+    ) -> Result<(), B::Error> {
+        let mut command_started = false;
+        let Some(state) = stmts.get_mut(&stmt) else {
+            Box::pin(self.reject_unknown_statement(stmt)).await?;
+            return Ok(());
+        };
+        // The command packet owns the bytes through execution,
+        // including while the reader checks the next packet.
+        let named = self
+            .client_capabilities
+            .contains(CapabilityFlags::CLIENT_QUERY_ATTRIBUTES);
+        let parameter_owner = if named {
+            Some(packet.owned_range(packet.len() - params.len()..packet.len())?)
+        } else {
+            None
+        };
+        let admission = if named {
+            Some(self.shim.query_attributes_admission().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "query-attributes allocation issuer is not installed",
+                )
+            })?)
+        } else {
+            None
+        };
+        self.run_execute_until_disconnect(
+            stmt,
+            params,
+            parameter_owner,
+            state,
+            flags,
+            admission,
+            &mut command_started,
+        )
+        .await?;
+        if command_started {
+            self.shim.on_command_finished(packet[0])?;
+        }
+        self.writer.flush_all().await?;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    async fn reject_unknown_statement(&mut self, stmt: u32) -> Result<(), B::Error> {
+        let opcode = 0x17;
+        self.shim.on_command_received(opcode)?;
+        self.shim.on_command_begin(opcode).await?;
+        if let Some((kind, message)) = self.shim.command_admission_error(opcode).await? {
+            writers::write_err(kind, message.as_bytes(), &mut self.writer).await?;
+        } else {
+            let message =
+                format!("Unknown prepared statement handler ({stmt}) given to mysql_stmt_precheck");
+            writers::write_err(
+                ErrorKind::ER_UNKNOWN_STMT_HANDLER,
+                message.as_bytes(),
+                &mut self.writer,
+            )
+            .await?;
+        }
+        self.shim.on_command_finished(opcode)?;
+        self.writer.flush_all().await?;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    async fn dispatch_cold_command(
+        &mut self,
+        seq: u8,
+        opcode: u8,
+        command: commands::Command<'_>,
+        stmts: &mut HashMap<u32, StatementData>,
+    ) -> Result<bool, B::Error> {
+        use commands::Command;
+
+        self.shim.on_command_received(opcode)?;
+        self.shim.on_command_begin(opcode).await?;
+        if let Some((kind, message)) = self.shim.command_admission_error(opcode).await? {
+            writers::write_err(kind, message.as_bytes(), &mut self.writer).await?;
+            self.shim.on_command_finished(opcode)?;
+            self.writer.flush_all().await?;
+            return Ok(true);
+        }
+        let mut command_started = true;
+        match command {
+            Command::Prepare(q) => {
+                let w = StatementMetaWriter {
+                    writer: &mut self.writer,
+                    stmts,
+                    client_capabilities: self.client_capabilities,
+                };
+
+                self.shim.on_prepare(q, w).await?;
+            }
+            Command::CreateDatabase(_) | Command::DropDatabase(_) => {
+                // COM_CREATE_DB/COM_DROP_DB were removed from the
+                // modern server command API. MySQL 8 parses their
+                // command bytes but answers 1047 rather than
+                // translating them into SQL DDL.
+                writers::write_err(
+                    ErrorKind::ER_UNKNOWN_COM_ERROR,
+                    b"Unknown command",
+                    &mut self.writer,
+                )
+                .await?;
+            }
+            Command::Refresh(flags) => {
+                if let Some(query) = mysql_refresh_query(flags) {
+                    self.run_query_until_disconnect(
+                        format!("{query} /* COM_REFRESH */").as_bytes(),
+                        false,
+                    )
+                    .await?;
+                    command_started = false;
+                } else {
+                    writers::write_err(
+                        ErrorKind::ER_WRONG_ARGUMENTS,
+                        b"invalid COM_REFRESH flags",
+                        &mut self.writer,
+                    )
+                    .await?;
+                }
+            }
+            Command::Statistics => {
+                if let Some((kind, message)) = self.shim.statistics_command_error().await {
+                    writers::write_err(kind, message.as_bytes(), &mut self.writer).await?;
+                } else {
+                    self.shim
+                        .on_statistics(StatisticsWriter {
+                            writer: &mut self.writer,
+                        })
+                        .await?;
+                }
+            }
+            Command::ProcessInfo => {
+                let outcome = {
+                    let results =
+                        QueryResultWriter::new(&mut self.writer, false, self.client_capabilities);
+                    poll_command_response(
+                        &mut self.reader,
+                        self.shim.on_process_info(results),
+                        "peer terminated connection while process information was running",
+                    )
+                    .await
+                };
+                match outcome {
+                    CommandResponseOutcome::Completed(result) => result?,
+                    CommandResponseOutcome::Peer(error) => {
+                        self.shim.on_query_cancelled().await?;
+                        return Err(error.into());
+                    }
+                }
+            }
+            Command::ProcessKill(connection_id) => {
+                self.run_query_until_disconnect(
+                    format!("KILL CONNECTION {connection_id}").as_bytes(),
+                    false,
+                )
+                .await?;
+                command_started = false;
+            }
+            Command::SetOption(option) => {
+                match option {
+                    0 => self
+                        .client_capabilities
+                        .insert(CapabilityFlags::CLIENT_MULTI_STATEMENTS),
+                    1 => self
+                        .client_capabilities
+                        .remove(CapabilityFlags::CLIENT_MULTI_STATEMENTS),
+                    _ => {
+                        writers::write_err(
+                            ErrorKind::ER_UNKNOWN_COM_ERROR,
+                            b"Unknown command",
+                            &mut self.writer,
+                        )
+                        .await?;
+                        self.shim.on_command_finished(opcode)?;
+                        self.writer.flush_all().await?;
+                        return Ok(true);
+                    }
+                }
+                self.shim
+                    .on_client_capabilities_changed(self.client_capabilities);
+                let status = self.shim.status_flags();
+                if self
+                    .client_capabilities
+                    .contains(CapabilityFlags::CLIENT_DEPRECATE_EOF)
+                {
+                    writers::write_ok_packet(
+                        &mut self.writer,
+                        self.client_capabilities,
+                        OkResponse {
+                            header: 0xfe,
+                            status_flags: status,
+                            ..OkResponse::default()
+                        },
+                    )
+                    .await?;
+                } else {
+                    writers::write_eof_packet(&mut self.writer, status, 0).await?;
+                }
+            }
+            Command::Shutdown => {
+                writers::write_err(
+                    ErrorKind::ER_SPECIFIC_ACCESS_DENIED_ERROR,
+                    b"Access denied; administrative privilege required",
+                    &mut self.writer,
+                )
+                .await?;
+            }
+            Command::Debug => {
+                // The backend's command gate has already checked
+                // the actual session. Native COM_DEBUG uses my_eof;
+                // it does not expose an internal dump over the wire.
+                let status = self.shim.status_flags();
+                if self
+                    .client_capabilities
+                    .contains(CapabilityFlags::CLIENT_DEPRECATE_EOF)
+                {
+                    writers::write_ok_packet(
+                        &mut self.writer,
+                        self.client_capabilities,
+                        OkResponse {
+                            header: 0xfe,
+                            status_flags: status,
+                            ..OkResponse::default()
+                        },
+                    )
+                    .await?;
+                } else {
+                    writers::write_eof_packet(&mut self.writer, status, 0).await?;
+                }
+            }
+            Command::TableDump(_) => {
+                writers::write_err(
+                    ErrorKind::ER_NOT_SUPPORTED_YET,
+                    b"COM_TABLE_DUMP is not supported",
+                    &mut self.writer,
+                )
+                .await?;
+            }
+            Command::SendLongData { stmt, param, data } => {
+                let Some(state) = stmts.get_mut(&stmt) else {
+                    // SEND_LONG_DATA never acknowledges even an
+                    // unknown handler. A stray ERR would become the
+                    // next real command's response.
+                    self.shim.on_command_finished(opcode)?;
+                    return Ok(true);
+                };
+                if param >= state.params {
+                    state.long_data_error = Some(ErrorKind::ER_WRONG_ARGUMENTS);
+                    self.shim.on_command_finished(opcode)?;
+                    return Ok(true);
+                }
+                let mut pending = LongData::default();
+                let (value, is_new) = match state.long_data.get_mut(&param) {
+                    Some(value) => (value, false),
+                    None => (&mut pending, true),
+                };
+                let admission = self.shim.wire_allocation_admission();
+                if value
+                    .append(data, self.shim.max_allowed_packet(), admission.as_ref())
+                    .is_err()
+                {
+                    // There is no response to SEND_LONG_DATA. Surface the error on EXECUTE.
+                    state.long_data_error = Some(ErrorKind::ER_UNKNOWN_ERROR);
+                    self.shim.on_command_finished(opcode)?;
+                    return Ok(true);
+                }
+                if is_new {
+                    state.long_data.insert(param, pending);
+                }
+            }
+            Command::Close(stmt) => {
+                self.shim.on_close(stmt).await;
+                stmts.remove(&stmt);
+                // NOTE: spec dictates no response from server
+            }
+            Command::ResetStatement(stmt) => {
+                if let Some(state) = stmts.get_mut(&stmt) {
+                    state.long_data.clear();
+                    state.long_data_error = None;
+                    self.shim.on_reset_statement(stmt).await?;
+                    writers::write_ok_packet(
+                        &mut self.writer,
+                        self.client_capabilities,
+                        OkResponse {
+                            status_flags: self.shim.status_flags(),
+                            ..OkResponse::default()
+                        },
+                    )
+                    .await?;
+                } else {
+                    writers::write_err(
+                        ErrorKind::ER_UNKNOWN_STMT_HANDLER,
+                        b"unknown prepared statement",
+                        &mut self.writer,
+                    )
+                    .await?;
+                }
+            }
+            Command::Fetch { stmt, rows } => {
+                let writer =
+                    QueryResultWriter::new(&mut self.writer, true, self.client_capabilities);
+                self.shim.on_fetch(stmt, rows, writer).await?;
+            }
+            Command::ResetConnection => {
+                stmts.clear();
+                self.shim.on_reset_connection().await?;
+                writers::write_ok_packet(
+                    &mut self.writer,
+                    self.client_capabilities,
+                    OkResponse {
+                        status_flags: self.shim.status_flags(),
+                        ..OkResponse::default()
+                    },
+                )
+                .await?;
+            }
+            Command::ChangeUser(payload) => {
+                stmts.clear();
+                if let Some((code, state, message)) = self.shim.on_change_user_begin().await? {
+                    writers::write_err_raw(code, &state, message.as_bytes(), &mut self.writer)
+                        .await?;
+                    self.shim.on_command_finished(opcode)?;
+                    self.writer.flush_all().await?;
+                    return Ok(false);
+                }
+                let request = match parse_change_user_native(payload, self.client_capabilities) {
+                    Ok(request) => request,
+                    Err((_error, first_error)) => {
+                        let (kind, message) = match first_error {
+                            Some(kind) => (kind, "Unknown command".to_owned()),
+                            None => (
+                                ErrorKind::ER_ACCESS_DENIED_CHANGE_USER_ERROR,
+                                self.shim.authentication_error_message(&[], 0, false, &[]),
+                            ),
+                        };
+                        self.shim
+                            .on_change_user_error(kind as u16, *kind.sqlstate(), &message);
+                        let (code, state, message) = self
+                            .shim
+                            .authentication_error_response()
+                            .unwrap_or((kind as u16, *kind.sqlstate(), message));
+                        writers::write_err_raw(code, &state, message.as_bytes(), &mut self.writer)
+                            .await?;
+                        self.shim.on_command_finished(opcode)?;
+                        self.writer.flush_all().await?;
+                        return Ok(false);
+                    }
+                };
+                // Validate the packet's charset with the same backend initializer
+                // policy as initial authentication, before selecting a plugin.
+                // The live connection's visible charset is not changed here.
+                let client_collation = myc::collations::Collation::resolve(
+                    myc::collations::CollationId::from(request.character_set),
+                );
+                if let Some((kind, message)) = self.shim.client_collation_error(
+                    request.character_set,
+                    client_collation.charset,
+                    client_collation.collation,
+                ) {
+                    self.shim
+                        .on_change_user_error(kind as u16, *kind.sqlstate(), &message);
+                    let (code, state, message) = self
+                        .shim
+                        .authentication_error_response()
+                        .unwrap_or((kind as u16, *kind.sqlstate(), message));
+                    writers::write_err_raw(code, &state, message.as_bytes(), &mut self.writer)
+                        .await?;
+                    self.shim.on_command_finished(opcode)?;
+                    self.writer.flush_all().await?;
+                    return Ok(false);
+                }
+                let salt = self.shim.change_user_salt();
+                let exchange = self
+                    .authenticate_exchange(
+                        request.username,
+                        request.character_set,
+                        false,
+                        request.plugin,
+                        &salt,
+                        (seq, request.auth_data),
+                    )
+                    .await;
+                let (authenticated, auth_seq, used_password) = match exchange {
+                    Ok(result) => result,
+                    Err(error) => {
+                        self.apply_authentication_result(
+                            request.username,
+                            request.character_set,
+                            false,
+                            false,
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                };
+                let authenticated = self
+                    .apply_authentication_result(
+                        request.username,
+                        request.character_set,
+                        false,
+                        authenticated,
+                    )
+                    .await;
+                self.writer.set_seq(auth_seq.wrapping_add(1));
+                if !authenticated {
+                    let password_marker = if used_password { &[1][..] } else { &[][..] };
+                    let message = self.shim.authentication_error_message(
+                        request.username,
+                        request.character_set,
+                        false,
+                        password_marker,
+                    );
+                    if let Some((code, state, first_message)) =
+                        self.shim.authentication_error_response()
+                    {
+                        writers::write_err_raw(
+                            code,
+                            &state,
+                            first_message.as_bytes(),
+                            &mut self.writer,
+                        )
+                        .await?;
+                    } else {
+                        let kind = ErrorKind::ER_ACCESS_DENIED_CHANGE_USER_ERROR;
+                        self.shim
+                            .on_change_user_error(kind as u16, *kind.sqlstate(), &message);
+                        let (code, state, message) = self
+                            .shim
+                            .authentication_error_response()
+                            .unwrap_or((kind as u16, *kind.sqlstate(), message));
+                        writers::write_err_raw(code, &state, message.as_bytes(), &mut self.writer)
+                            .await?;
+                    }
+                    self.shim.on_command_finished(opcode)?;
+                    self.writer.flush_all().await?;
+                    return Ok(false);
+                }
+                if let Some((kind, message)) = self
+                    .shim
+                    .on_change_user(request.username, request.database, request.character_set)
+                    .await?
+                {
+                    // The real install producer may already have published
+                    // first DA. Only a backend without it receives this
+                    // original transport failure publication.
+                    let first = self.shim.authentication_error_response();
+                    if first.is_none() {
+                        self.shim
+                            .on_change_user_error(kind as u16, *kind.sqlstate(), &message);
+                    }
+                    let (code, state, message) = first
+                        .or_else(|| self.shim.authentication_error_response())
+                        .unwrap_or((kind as u16, *kind.sqlstate(), message));
+                    writers::write_err_raw(code, &state, message.as_bytes(), &mut self.writer)
+                        .await?;
+                    self.shim.on_command_finished(opcode)?;
+                    self.writer.flush_all().await?;
+                    return Ok(false);
+                } else {
+                    self.shim
+                        .on_change_user_connection_attrs(request.connection_attrs)?;
+                    writers::write_ok_packet(
+                        &mut self.writer,
+                        self.client_capabilities,
+                        OkResponse {
+                            status_flags: self.shim.status_flags(),
+                            ..OkResponse::default()
+                        },
+                    )
+                    .await?;
+                }
+            }
+            Command::ListFields(payload) => {
+                let w = QueryResultWriter::new(&mut self.writer, false, self.client_capabilities);
+                self.shim.on_list_fields(payload, w).await?;
+            }
+            Command::Init(schema) => {
+                let w = InitWriter {
+                    client_capabilities: self.client_capabilities,
+                    writer: &mut self.writer,
+                };
+                self.shim.on_init(schema, w).await?;
+            }
+            Command::Ping => {
+                writers::write_ok_packet(
+                    &mut self.writer,
+                    self.client_capabilities,
+                    OkResponse {
+                        status_flags: self.shim.status_flags(),
+                        ..OkResponse::default()
+                    },
+                )
+                .await?;
+            }
+            Command::Unknown(command) => {
+                writers::write_err(
+                    ErrorKind::ER_UNKNOWN_COM_ERROR,
+                    format!("unknown command {command}").as_bytes(),
+                    &mut self.writer,
+                )
+                .await?;
+            }
+            Command::Quit => {
+                self.shim.on_command_finished(opcode)?;
+                return Ok(false);
+            }
+            Command::Query(_) | Command::Execute { .. } => {
+                unreachable!("hot command dispatched separately")
+            }
+        }
+        if command_started {
+            self.shim.on_command_finished(opcode)?;
+        }
+        self.writer.flush_all().await?;
+        Ok(true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    async fn reject_malformed_command(&mut self, packet: &Packet) -> Result<(), B::Error> {
+        // Native get_command treats an empty packet as COM_SLEEP,
+        // which dispatches and rejects it, unlike malformed fields.
+        if packet.is_empty() {
+            self.shim.on_command_received(0)?;
+            self.shim.on_command_begin(0).await?;
+            if let Some((kind, message)) = self.shim.command_admission_error(0).await? {
+                writers::write_err(kind, message.as_bytes(), &mut self.writer).await?;
+                self.shim.on_command_finished(0)?;
+                self.writer.flush_all().await?;
+                return Ok(());
+            }
+        }
+        let bind_command = matches!(packet.first(), Some(0x03 | 0x17));
+        writers::write_err(
+            if bind_command {
+                ErrorKind::ER_MALFORMED_PACKET
+            } else {
+                ErrorKind::ER_UNKNOWN_COM_ERROR
+            },
+            if bind_command {
+                &b"Malformed communication packet."[..]
+            } else {
+                &b"malformed command packet"[..]
+            },
+            &mut self.writer,
+        )
+        .await?;
+        if packet.is_empty() {
+            self.shim.on_command_finished(0)?;
+        }
+        self.writer.flush_all().await?;
         Ok(())
     }
 

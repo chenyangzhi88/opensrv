@@ -231,6 +231,12 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
             }
             return Ok(());
         }
+        self.write_unbuffered(header, bytes).await
+    }
+
+    #[cold]
+    #[inline(never)]
+    async fn write_unbuffered(&mut self, header: &[u8], bytes: &[u8]) -> io::Result<()> {
         self.flush_completed().await?;
         self.write_network(header).await?;
         self.write_network(bytes).await
@@ -256,6 +262,16 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
             return Ok(());
         }
 
+        self.flush_pending(length, first).await
+    }
+
+    #[cold]
+    #[inline(never)]
+    async fn flush_pending(
+        &mut self,
+        length: usize,
+        first: Poll<io::Result<usize>>,
+    ) -> io::Result<()> {
         // A suspended or failed write takes ownership of the bytes and their
         // grant. Cancelling it cannot leave a partially published packet queued.
         let mut packet = self.packet_builder.take_buffer();
@@ -297,19 +313,38 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
                 return Ok(());
             }
 
-            let packet = self.packet_builder.take_buffer();
-            self.ready_len = 0;
-            let payload = &packet.as_slice()[payload_start..];
-            self.set_seq(sequence.wrapping_add(classic_packet_count(payload_len) as u8));
-            self.write_network(&packet.as_slice()[..offset]).await?;
-            for (index, chunk) in classic_packet_chunks(payload).enumerate() {
-                let header = classic_header(chunk.len(), sequence.wrapping_add(index as u8));
-                self.write_network(&header).await?;
-                self.write_network(chunk).await?;
-            }
-            return Ok(());
+            return self
+                .write_continuations(offset, payload_start, payload_len, sequence)
+                .await;
         }
+        self.write_compressed(offset).await
+    }
 
+    #[cold]
+    #[inline(never)]
+    async fn write_continuations(
+        &mut self,
+        offset: usize,
+        payload_start: usize,
+        payload_len: usize,
+        sequence: u8,
+    ) -> io::Result<()> {
+        let packet = self.packet_builder.take_buffer();
+        self.ready_len = 0;
+        let payload = &packet.as_slice()[payload_start..];
+        self.set_seq(sequence.wrapping_add(classic_packet_count(payload_len) as u8));
+        self.write_network(&packet.as_slice()[..offset]).await?;
+        for (index, chunk) in classic_packet_chunks(payload).enumerate() {
+            let header = classic_header(chunk.len(), sequence.wrapping_add(index as u8));
+            self.write_network(&header).await?;
+            self.write_network(chunk).await?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    async fn write_compressed(&mut self, offset: usize) -> io::Result<()> {
         // Compression wraps the classic stream, including continuation headers
         // and the zero-length terminator at an exact U24_MAX boundary.
         let mut packet = self.packet_builder.take_buffer();
@@ -383,14 +418,24 @@ async fn poll_network_write<T>(
 async fn finish_network_write<T>(
     network_settings: Option<&crate::NetworkSettings>,
     first: Poll<io::Result<T>>,
+    operation: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
+) -> io::Result<T> {
+    match first {
+        Poll::Pending => retry_network_write(network_settings, None, operation).await,
+        Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+            retry_network_write(network_settings, Some(error), operation).await
+        }
+        Poll::Ready(result) => result,
+    }
+}
+
+#[cold]
+#[inline(never)]
+async fn retry_network_write<T>(
+    network_settings: Option<&crate::NetworkSettings>,
+    interrupted: Option<io::Error>,
     mut operation: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
 ) -> io::Result<T> {
-    let interrupted = match first {
-        Poll::Pending => None,
-        Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => Some(error),
-        Poll::Ready(result) => return result,
-    };
-
     let read_settings = || network_settings.map(|read| read()).transpose();
     let mut settings = read_settings()?;
     let mut retries = 0;

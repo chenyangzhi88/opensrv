@@ -75,7 +75,12 @@ where
     mi.run().await
 }
 
-pub async fn secure_run_with_options<B, R, W>(
+type BoxedRead<'a> = Pin<Box<dyn AsyncRead + Send + 'a>>;
+type BoxedWrite<'a> = Pin<Box<dyn AsyncWrite + Send + 'a>>;
+
+#[cold]
+#[inline(never)]
+pub async fn secure_run_with_options<'a, B, R, W>(
     mut shim: B,
     writer: W,
     opts: IntermediaryOptions,
@@ -83,16 +88,16 @@ pub async fn secure_run_with_options<B, R, W>(
     init_params: (ClientHandshake, u8, CapabilityFlags, bool, PacketReader<R>),
 ) -> Result<(), B::Error>
 where
-    B: AsyncMysqlShim<WriteHalf<TlsStream<Duplex<PacketReader<R>, W>>>> + Send + Sync,
-    R: AsyncRead + Send + Unpin,
-    W: AsyncWrite + Send + Unpin,
+    B: AsyncMysqlShim<BoxedWrite<'a>> + Send + Sync,
+    R: AsyncRead + Send + Unpin + 'a,
+    W: AsyncWrite + Send + Unpin + 'a,
 {
     let (handshake, seq, client_capabilities, uncompressed_allowed, reader) = init_params;
     let (reader, writer, session, peer_certificates) =
         switch_to_tls_session(tls_config, reader, writer).await?;
     shim.on_tls_session(session, &peer_certificates)?;
-    let reader = PacketReader::new(reader);
-    let writer = PacketWriter::new(writer);
+    let reader = PacketReader::new(Box::pin(reader) as BoxedRead<'a>);
+    let writer = PacketWriter::new(Box::pin(writer) as BoxedWrite<'a>);
 
     let process_use_statement_on_query = opts.process_use_statement_on_query;
     let reject_connection_on_dbname_absence = opts.reject_connection_on_dbname_absence;
@@ -127,6 +132,8 @@ where
     mi.run().await
 }
 
+#[cold]
+#[inline(never)]
 async fn switch_to_tls_session<R: AsyncRead + Send + Unpin, W: AsyncWrite + Send + Unpin>(
     config: Arc<ServerConfig>,
     reader: R,
