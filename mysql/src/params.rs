@@ -87,10 +87,53 @@ pub struct RawParamValue<'a> {
     pub raw_value: &'a [u8],
     pub is_long_data: bool,
 }
+// Parameter counts are known before the two canonical decoders run.
+// A single binding lives with its command frame in either phase.
+enum Parameters<T> {
+    Empty,
+    Single(T),
+    Multiple(Vec<T>),
+}
+
+impl<T> Parameters<T> {
+    fn for_count(count: usize) -> Result<Self, BindError> {
+        if count <= 1 {
+            return Ok(Self::Empty);
+        }
+        let mut values = Vec::new();
+        values.try_reserve_exact(count).map_err(allocation_error)?;
+        Ok(Self::Multiple(values))
+    }
+
+    fn push(&mut self, value: T) {
+        match self {
+            Self::Empty => *self = Self::Single(value),
+            Self::Single(_) => unreachable!("parameter count was validated"),
+            Self::Multiple(values) => values.push(value),
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Empty => &[],
+            Self::Single(value) => std::slice::from_ref(value),
+            Self::Multiple(values) => values,
+        }
+    }
+
+    fn into_vec(self) -> Vec<T> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Single(value) => vec![value],
+            Self::Multiple(values) => values,
+        }
+    }
+}
+
 /// First P slots bind placeholders; an installed service can see all N slots,
 /// including named placeholders. The permit lives with this actual collection.
 pub struct ParsedBindings<'a> {
-    slots: Vec<RawParamValue<'a>>,
+    slots: Parameters<RawParamValue<'a>>,
     placeholder_count: u16,
     has_new_types: bool,
     query_attributes: bool,
@@ -105,7 +148,7 @@ pub struct ParsedBindings<'a> {
 }
 impl ParsedBindings<'_> {
     pub fn slots(&self) -> &[RawParamValue<'_>] {
-        &self.slots
+        self.slots.as_slice()
     }
     pub fn placeholder_count(&self) -> u16 {
         self.placeholder_count
@@ -120,7 +163,7 @@ impl ParsedBindings<'_> {
         self.execute_flags
     }
     pub fn has_named_values(&self) -> bool {
-        self.slots.iter().any(|slot| slot.name.is_some())
+        self.slots.as_slice().iter().any(|slot| slot.name.is_some())
     }
 }
 impl<'a> ParsedBindings<'a> {
@@ -151,8 +194,7 @@ impl<'a> ParsedBindings<'a> {
             .checked_mul(std::mem::size_of::<ParamValue<'_>>())
             .ok_or_else(|| error(BindErrorPhase::Admission, "placeholder capacity overflow"))?;
         let allocation = admit(&self.admission, bytes)?;
-        let mut values = Vec::new();
-        values.try_reserve_exact(count).map_err(allocation_error)?;
+        let mut values = Parameters::for_count(count)?;
         if self.has_new_types && count > 0 {
             let bytes = count
                 .checked_mul(std::mem::size_of::<(u16, bool)>())
@@ -172,7 +214,7 @@ impl<'a> ParsedBindings<'a> {
                 *owner = lease;
             }
         }
-        for (ordinal, slot) in self.slots.iter().take(count).enumerate() {
+        for (ordinal, slot) in self.slots.as_slice().iter().take(count).enumerate() {
             if self.has_new_types {
                 let types = self
                     .bound_types
@@ -245,13 +287,13 @@ impl<'a> ParsedBindings<'a> {
 }
 /// Actual converted placeholder collection and its retained admission permit.
 pub struct BoundParameters<'a> {
-    values: Vec<ParamValue<'a>>,
+    values: Parameters<ParamValue<'a>>,
     _allocation: Option<CommandAllocation>,
 }
 impl<'a> std::ops::Deref for BoundParameters<'a> {
     type Target = [ParamValue<'a>];
     fn deref(&self) -> &Self::Target {
-        &self.values
+        self.values.as_slice()
     }
 }
 /// One fallible parser, with explicit QUERY or actual StatementData provenance.
@@ -337,7 +379,7 @@ impl<'a> ParamParser<'a> {
         }
         parsed
             .bind_placeholders()
-            .map(|values| values.values)
+            .map(|values| values.values.into_vec())
             .map_err(BindError::into_io)
     }
     pub fn parse_bindings(mut self) -> Result<ParsedBindings<'a>, BindError> {
@@ -418,8 +460,7 @@ impl<'a> ParamParser<'a> {
             .checked_mul(std::mem::size_of::<RawParamValue<'_>>())
             .ok_or_else(|| error(BindErrorPhase::Admission, "binding capacity overflow"))?;
         let allocation = admit(&self.admission, capacity)?;
-        let mut slots = Vec::new();
-        slots.try_reserve_exact(count).map_err(allocation_error)?;
+        let mut slots = Parameters::for_count(count)?;
         input = layout.walk(|slot| slots.push(slot))?;
         Ok(ParsedBindings {
             slots,

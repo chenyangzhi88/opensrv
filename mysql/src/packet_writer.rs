@@ -205,14 +205,15 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
             && self.packet_builder.buffer.len() == self.ready_len
     }
 
-    pub(crate) async fn write_resultset_metadata(
+    pub(crate) async fn write_preencoded_packets(
         &mut self,
         bytes: &[u8],
         next_sequence: u8,
     ) -> io::Result<()> {
         debug_assert!(self.can_write_resultset_metadata());
+        self.write_completed(&[], bytes).await?;
         self.set_seq(next_sequence);
-        self.write_completed(&[], bytes).await
+        Ok(())
     }
 
     async fn write_completed(&mut self, header: &[u8], bytes: &[u8]) -> io::Result<()> {
@@ -220,7 +221,9 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
         if self.buffer_responses && length < RESPONSE_BUFFER_LIMIT {
             debug_assert_eq!(self.packet_builder.buffer.len(), self.ready_len);
             self.packet_builder.reserve(length)?;
-            self.packet_builder.buffer.extend_from_slice(header);
+            if !header.is_empty() {
+                self.packet_builder.buffer.extend_from_slice(header);
+            }
             self.packet_builder.buffer.extend_from_slice(bytes);
             self.ready_len += length;
             if self.ready_len >= RESPONSE_BUFFER_LIMIT {

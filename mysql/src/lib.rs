@@ -2673,13 +2673,19 @@ where
                                 self.writer.flush_all().await?;
                                 continue;
                             };
-                            // Same actual allocation, not a copied tail or a
-                            // borrow of a mutable reader buffer. Lookup first.
-                            let params =
-                                packet.owned_range(packet.len() - params.len()..packet.len())?;
+                            // The command packet owns the bytes through execution,
+                            // including while the reader checks the next packet.
                             let named = self
                                 .client_capabilities
                                 .contains(CapabilityFlags::CLIENT_QUERY_ATTRIBUTES);
+                            let parameter_owner = if named {
+                                Some(
+                                    packet
+                                        .owned_range(packet.len() - params.len()..packet.len())?,
+                                )
+                            } else {
+                                None
+                            };
                             let admission = if named {
                                 Some(self.shim.query_attributes_admission().ok_or_else(|| {
                                     io::Error::new(
@@ -2692,7 +2698,8 @@ where
                             };
                             self.run_execute_until_disconnect(
                                 stmt,
-                                &params,
+                                params,
+                                parameter_owner,
                                 state,
                                 flags,
                                 admission,
@@ -3096,7 +3103,8 @@ where
     async fn run_execute_until_disconnect(
         &mut self,
         stmt: u32,
-        raw_params: &bytes::Bytes,
+        raw_params: &[u8],
+        parameter_owner: Option<bytes::Bytes>,
         state: &mut StatementData,
         flags: u8,
         admission: Option<CommandAllocationAdmission>,
@@ -3133,8 +3141,8 @@ where
                 return Err(error.into_io().into());
             }
         };
-        if named {
-            bindings.retain_packet(raw_params.clone());
+        if let Some(owner) = parameter_owner {
+            bindings.retain_packet(owner);
         }
         self.shim.on_command_received(0x17)?;
         self.shim.on_command_begin(0x17).await?;

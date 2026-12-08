@@ -101,24 +101,52 @@ struct ReadBufferGuard<'a> {
 impl<'a> ReadBufferGuard<'a> {
     fn new(
         owner: &'a mut Bytes,
+        head: &mut usize,
         allocation: &mut Option<CommandAllocation>,
         admission: Option<&CommandAllocationAdmission>,
         target: usize,
     ) -> io::Result<Self> {
-        let initialized = owner.len();
+        let initialized = owner.len() - *head;
         let candidate = std::mem::take(owner).try_into_mut();
         let buffer = match candidate {
-            Ok(bytes) if bytes.capacity() >= target => bytes,
+            Ok(mut bytes)
+                if bytes.capacity() >= target
+                    && (initialized != 0 || bytes.capacity() == target) =>
+            {
+                if initialized == 0 {
+                    bytes.clear();
+                    *head = 0;
+                } else if bytes.capacity() - *head < target {
+                    bytes.copy_within(*head.., 0);
+                    bytes.truncate(initialized);
+                    *head = 0;
+                }
+                bytes
+            }
             candidate => {
-                *owner = match candidate { Ok(bytes) => bytes.freeze(), Err(bytes) => bytes };
+                if initialized == 0 {
+                    // A large command keeps its allocation until the command
+                    // is consumed. Return to the idle buffer size before
+                    // admitting the next command so memory limits stay live.
+                    drop(candidate);
+                    *head = 0;
+                    *allocation = None;
+                } else {
+                    *owner = match candidate {
+                        Ok(bytes) => bytes.freeze(),
+                        Err(bytes) => bytes,
+                    };
+                }
                 let permit = admit(admission, target)?;
                 let mut bytes = BytesMut::with_capacity(target);
-                bytes.extend_from_slice(owner);
+                bytes.extend_from_slice(&owner[*head..]);
                 owner.clear();
+                *head = 0;
                 *allocation = permit;
                 bytes
             }
         };
+        let initialized = buffer.len();
         Ok(Self { owner, buffer, initialized })
     }
 
@@ -162,6 +190,7 @@ fn leased(bytes: Bytes, allocation: Option<CommandAllocation>) -> Bytes {
 
 pub struct PacketReader<R> {
     bytes: bytes::Bytes,
+    head: usize,
     pub r: R,
     compression: CompressionAlgorithm,
     compressed_bytes: BytesMut,
@@ -179,6 +208,7 @@ impl<R> PacketReader<R> {
     pub fn new(r: R) -> Self {
         PacketReader {
             bytes: bytes::Bytes::new(),
+            head: 0,
             r,
             compression: CompressionAlgorithm::None,
             compressed_bytes: BytesMut::new(),
@@ -191,6 +221,10 @@ impl<R> PacketReader<R> {
             compressed_allocation: None,
             deferred_packet: None,
         }
+    }
+
+    fn unread(&self) -> &[u8] {
+        &self.bytes[self.head..]
     }
 
     pub(crate) fn set_max_allowed_packet(&mut self, max_allowed_packet: usize) {
@@ -228,6 +262,7 @@ impl<R> PacketReader<R> {
     fn enable_compression_algorithm(&mut self, compression: CompressionAlgorithm) {
         self.compression = compression;
         self.bytes = bytes::Bytes::new();
+        self.head = 0;
         self.compressed_bytes = BytesMut::new();
         self.compressed_seq = 0;
         self.new_command_in_progress = false;
@@ -257,6 +292,7 @@ impl<R> PacketReader<R> {
 impl<R: Read> PacketReader<R> {
     #[allow(dead_code)]
     pub fn next(&mut self) -> io::Result<Option<(u8, Packet)>> {
+        self.bytes = self.bytes.slice(std::mem::take(&mut self.head)..);
         loop {
             let last_buffer_size = self.bytes.len();
             // Check the declared logical length before the continuation parser
@@ -314,13 +350,10 @@ impl<R: AsyncRead + Unpin> AsyncRead for PacketReader<R> {
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
-        // if our buffer have content, send those immediately
-        if !self.bytes.is_empty() {
-            let length = buf.remaining().min(self.bytes.len());
-            buf.put_slice(&self.bytes.split_to(length));
-            if self.bytes.is_empty() {
-                self.allocation = None;
-            }
+        if !self.unread().is_empty() {
+            let length = buf.remaining().min(self.unread().len());
+            buf.put_slice(&self.unread()[..length]);
+            self.head += length;
             std::task::Poll::Ready(Ok(()))
         } else {
             std::pin::Pin::new(&mut self.r).poll_read(cx, buf)
@@ -426,15 +459,18 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
         } else {
             uncompressed_len
         };
-        let start = self.bytes.len();
+        let start = self.unread().len();
         if start.saturating_add(decoded_length) > self.max_allowed_packet.saturating_add(U24_MAX + 8) {
             return Err(compressed_packet_too_large());
         }
         let mut output = ReadBufferGuard::new(
-            &mut self.bytes, &mut self.allocation, self.admission.as_ref(),
+            &mut self.bytes,
+            &mut self.head,
+            &mut self.allocation,
+            self.admission.as_ref(),
             (start + decoded_length).max(start.saturating_mul(2)).max(1),
         )?;
-        output.buffer.resize(start + decoded_length, 0);
+        output.buffer.resize(output.initialized + decoded_length, 0);
         let decoded = output.remaining();
         if uncompressed_len == 0 {
             decoded.copy_from_slice(payload);
@@ -488,7 +524,7 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
         // before awaiting again, and leave the reusable prefix in the reader.
         while self.compressed_bytes.len() < target {
             let remaining = target - self.compressed_bytes.len();
-            let partial = !self.compressed_bytes.is_empty() || !self.bytes.is_empty();
+            let partial = !self.compressed_bytes.is_empty() || !self.unread().is_empty();
             let read = Self::read_network(
                 &mut self.r, self.network_settings.as_ref(), &mut (&mut self.compressed_bytes).limit(remaining),
                 partial, idle,
@@ -555,26 +591,32 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
         idle: Option<std::time::Duration>,
     ) -> io::Result<Option<(u8, Packet)>> {
         loop {
-            let last_buffer_size = self.bytes.len();
+            let last_buffer_size = self.unread().len();
             // The compression envelope is a transport chunk, not the logical
             // packet bound. Its decoded stream uses the same length gate.
-            if encoded_packet_exceeds_limit(&self.bytes, self.max_allowed_packet) {
+            if encoded_packet_exceeds_limit(self.unread(), self.max_allowed_packet) {
                 return Err(packet_too_large());
             }
-            if !self.bytes.is_empty() {
-                match packet_layout(&self.bytes) {
+            if !self.unread().is_empty() {
+                match packet_layout(self.unread()) {
                     Ok((offset, length, final_sequence)) => {
-                        let payload = if length < U24_MAX {
-                            leased(self.bytes.slice(4..offset), self.allocation.clone())
+                        let (payload, allocation) = if length < U24_MAX {
+                            (
+                                self.bytes.slice(self.head + 4..self.head + offset),
+                                self.allocation.clone(),
+                            )
                         } else {
                             let permit = admit(self.admission.as_ref(), length)?;
-                            leased(join_payload(&self.bytes[..offset], length), permit)
+                            (join_payload(&self.unread()[..offset], length), permit)
                         };
-                        self.bytes = self.bytes.slice(offset..);
-                        if self.bytes.is_empty() {
-                            self.allocation = None;
-                        }
-                        return Ok(Some((final_sequence, Packet::from_bytes(payload))));
+                        self.head += offset;
+                        return Ok(Some((
+                            final_sequence,
+                            Packet {
+                                bytes: payload,
+                                allocation,
+                            },
+                        )));
                     }
                     Err(nom::Err::Incomplete(_)) => {}
                     Err(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed MySQL packet framing")),
@@ -583,23 +625,27 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
 
             if self.compression != CompressionAlgorithm::None {
                 if !self.read_compressed_frame(idle).await? {
-                    if self.bytes.is_empty() {
+                    if self.unread().is_empty() {
                         return Ok(None);
                     }
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
-                        format!("{} unhandled compressed bytes", self.bytes.len()),
+                        format!("{} unhandled compressed bytes", self.unread().len()),
                     ));
                 }
                 continue;
             }
             // read more buffer
             let minimum = self.network_buffer_length()?;
-            let partial = !self.bytes.is_empty();
+            let partial = !self.unread().is_empty();
             let target = calc_new_buf_size_with_minimum(last_buffer_size, minimum);
             let target = if target <= last_buffer_size { last_buffer_size * 2 } else { target };
             let mut buffer = ReadBufferGuard::new(
-                &mut self.bytes, &mut self.allocation, self.admission.as_ref(), target,
+                &mut self.bytes,
+                &mut self.head,
+                &mut self.allocation,
+                self.admission.as_ref(),
+                target,
             )?;
             let read_cnt = Self::read_network(
                 &mut self.r,
@@ -613,12 +659,12 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
             drop(buffer);
 
             if read_cnt == 0 {
-                if self.bytes.is_empty() {
+                if self.unread().is_empty() {
                     return Ok(None);
                 } else {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
-                        format!("{} unhandled bytes", self.bytes.len()),
+                        format!("{} unhandled bytes", self.unread().len()),
                     ));
                 }
             }
@@ -804,11 +850,15 @@ impl nom::Slice<RangeFrom<usize>> for NomBytes {
 #[derive(Clone)]
 pub struct Packet {
     bytes: bytes::Bytes,
+    allocation: Option<CommandAllocation>,
 }
 
 impl Packet {
     fn from_bytes(bytes: bytes::Bytes) -> Self {
-        Packet { bytes }
+        Packet {
+            bytes,
+            allocation: None,
+        }
     }
 
     /// A zero-copy owner of a checked command-body range. Keeping this Bytes
@@ -820,7 +870,7 @@ impl Packet {
                 "packet range out of bounds",
             ));
         }
-        Ok(self.bytes.slice(range))
+        Ok(leased(self.bytes.slice(range), self.allocation.clone()))
     }
 }
 

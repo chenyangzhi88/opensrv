@@ -346,7 +346,7 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
     ) -> io::Result<RowWriter<'a, 'columns, W>> {
         if self.can_use_preencoded_metadata() && self.client_capabilities == metadata.capabilities {
             self.writer
-                .write_resultset_metadata(
+                .write_preencoded_packets(
                     &metadata.bytes.as_slice()[..metadata.length],
                     metadata.next_sequence,
                 )

@@ -531,3 +531,19 @@ async fn preencoded_metadata_falls_back_after_sequence_one_and_under_compression
         assert_eq!(outputs[0], outputs[1]);
     }
 }
+
+#[tokio::test]
+async fn preencoded_packets_share_the_response_buffer_and_advance_sequence() {
+    let mut output = Vec::new();
+    let mut writer = PacketWriter::new(&mut output);
+    writer.set_buffer_responses(true);
+    writer.set_seq(1);
+    let prefix = b"\x01\0\0\x01\x01\x01\0\0\x02x";
+    writer.write_preencoded_packets(prefix, 3).await.unwrap();
+    writer.write_all(b"row").unwrap();
+    writer.end_packet().await.unwrap();
+    assert_eq!(writer.sequence(), 4);
+    writer.flush_all().await.unwrap();
+    drop(writer);
+    assert_eq!(output, [prefix.as_slice(), b"\x03\0\0\x03row"].concat());
+}

@@ -2850,7 +2850,15 @@ async fn deferred_setter_allocation_failure_is_operational_and_releases_actual_b
         };
         let params = bytes::Bytes::from_static(&[1, 1, 1, 254, 0, 0]);
         let error = intermediary
-            .run_execute_until_disconnect(7, &params, &mut state, 8, Some(admission), &mut false)
+            .run_execute_until_disconnect(
+                7,
+                &params,
+                Some(params.clone()),
+                &mut state,
+                8,
+                Some(admission),
+                &mut false,
+            )
             .await
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
@@ -2952,6 +2960,7 @@ async fn early_deferred_gate_retains_same_value_and_admission_until_actual_state
                 .run_execute_until_disconnect(
                     7,
                     &params,
+                    Some(params.clone()),
                     &mut state,
                     8,
                     admission.clone(),

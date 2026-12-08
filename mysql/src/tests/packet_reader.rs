@@ -744,3 +744,43 @@ async fn configured_packet_limit_applies_to_plain_and_compressed_payloads() {
     reader.enable_compression();
     assert!(reader.next_async().await.is_err());
 }
+
+#[tokio::test]
+async fn pipelined_packets_advance_the_cursor_and_reuse_the_empty_buffer() {
+    let mut reader = PacketReader::new(&b"\x01\0\0\0a\x01\0\0\0b"[..]);
+    let (_, first) = reader.next_async().await.unwrap().unwrap();
+    let base = reader.bytes.as_ptr();
+    assert_eq!(reader.head, 5);
+    assert_eq!(reader.unread(), b"\x01\0\0\0b");
+    let (_, second) = reader.next_async().await.unwrap().unwrap();
+    assert_eq!(&*first, b"a");
+    assert_eq!(&*second, b"b");
+    assert_eq!(reader.bytes.as_ptr(), base);
+    assert_eq!(reader.head, 10);
+    drop((first, second));
+
+    reader.r = &b"\x01\0\0\0c"[..];
+    let (_, third) = reader.next_async().await.unwrap().unwrap();
+    assert_eq!(&*third, b"c");
+    assert_eq!(reader.bytes.as_ptr(), base);
+    assert_eq!(reader.head, 5);
+}
+
+#[tokio::test]
+async fn exhausted_large_command_releases_its_buffer_on_the_next_read() {
+    let length = 2 * PACKET_BUFFER_SIZE;
+    let mut input = length.to_le_bytes()[..3].to_vec();
+    input.push(0);
+    input.resize(4 + length, b'x');
+    let mut reader = PacketReader::new(input.as_slice());
+    let (_, large) = reader.next_async().await.unwrap().unwrap();
+    assert_eq!(large.len(), length);
+    drop(large);
+
+    reader.r = &b"\x01\0\0\0a"[..];
+    let (_, small) = reader.next_async().await.unwrap().unwrap();
+    assert_eq!(&*small, b"a");
+    let bytes = std::mem::take(&mut reader.bytes);
+    drop(small);
+    assert_eq!(bytes.try_into_mut().unwrap().capacity(), PACKET_BUFFER_SIZE);
+}
