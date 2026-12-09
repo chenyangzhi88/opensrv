@@ -1811,6 +1811,25 @@ where
         Ok(())
     }
 
+    async fn read_authentication_reply(
+        &mut self,
+        disconnect_message: &'static str,
+    ) -> Result<(u8, Packet), B::Error> {
+        self.writer.flush_all().await?;
+        // A server challenge and its client reply share the compression
+        // counter during the same authentication exchange.
+        self.reader
+            .set_compressed_sequence(self.writer.compressed_sequence());
+        let reply = self
+            .reader
+            .next_async_in_exchange(self.writer.sequence())
+            .await?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionAborted, disconnect_message))?;
+        self.writer
+            .set_compressed_sequence(self.reader.compressed_sequence());
+        Ok(reply)
+    }
+
     async fn authenticate_exchange(
         &mut self,
         username: &[u8],
@@ -1891,20 +1910,10 @@ where
                 self.writer.write_all(&[0x00])?;
             }
             self.writer.end_packet().await?;
-            self.writer.flush_all().await?;
             let (response_seq, switched_response) = self
-                .reader
-                .next_async_in_exchange(self.writer.sequence())
-                .await?
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "peer terminated authentication switch",
-                    )
-                })?;
+                .read_authentication_reply("peer terminated authentication switch")
+                .await?;
             seq = response_seq;
-            self.writer
-                .set_compressed_sequence(self.reader.compressed_sequence());
             response = Zeroizing::new(switched_response.to_vec());
             empty_password_authenticated = None;
             used_password |= auth_response_uses_password(&response);
@@ -1959,39 +1968,19 @@ where
                 } else {
                     self.writer.write_all(&[0x01, 0x04])?;
                     self.writer.end_packet().await?;
-                    self.writer.flush_all().await?;
                     let (response_seq, full_response) = self
-                        .reader
-                        .next_async_in_exchange(self.writer.sequence())
-                        .await?
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::ConnectionAborted,
-                                "peer terminated caching_sha2_password authentication",
-                            )
-                        })?;
+                        .read_authentication_reply("peer terminated caching_sha2_password authentication")
+                        .await?;
                     seq = response_seq;
-                    self.writer
-                        .set_compressed_sequence(self.reader.compressed_sequence());
                     let full_response = if full_response.as_ref() == [0x02] {
                         self.writer.set_seq(seq.wrapping_add(1));
                         self.writer.write_all(&[0x01])?;
                         self.writer.write_all(caching_sha2.public_key.as_bytes())?;
                         self.writer.end_packet().await?;
-                        self.writer.flush_all().await?;
                         let (encrypted_seq, encrypted) = self
-                            .reader
-                            .next_async_in_exchange(self.writer.sequence())
-                            .await?
-                            .ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::ConnectionAborted,
-                                    "peer terminated RSA authentication",
-                                )
-                            })?;
+                            .read_authentication_reply("peer terminated RSA authentication")
+                            .await?;
                         seq = encrypted_seq;
-                        self.writer
-                            .set_compressed_sequence(self.reader.compressed_sequence());
                         Zeroizing::new(encrypted.to_vec())
                     } else {
                         Zeroizing::new(full_response.to_vec())
@@ -2022,20 +2011,10 @@ where
                 let full_response = if response.as_slice() == [0x01] {
                     self.writer.write_all(sha256.public_key.as_bytes())?;
                     self.writer.end_packet().await?;
-                    self.writer.flush_all().await?;
                     let (encrypted_seq, encrypted) = self
-                        .reader
-                        .next_async_in_exchange(self.writer.sequence())
-                        .await?
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::ConnectionAborted,
-                                "peer terminated sha256_password RSA authentication",
-                            )
-                        })?;
+                        .read_authentication_reply("peer terminated sha256_password RSA authentication")
+                        .await?;
                     seq = encrypted_seq;
-                    self.writer
-                        .set_compressed_sequence(self.reader.compressed_sequence());
                     Zeroizing::new(encrypted.to_vec())
                 } else {
                     response
@@ -2105,20 +2084,10 @@ where
             self.writer.write_all(&[0x00])?;
             self.writer.write_all(prompt)?;
             self.writer.end_packet().await?;
-            self.writer.flush_all().await?;
             let (response_seq, response) = self
-                .reader
-                .next_async_in_exchange(self.writer.sequence())
-                .await?
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "peer terminated next-factor authentication",
-                    )
-                })?;
+                .read_authentication_reply("peer terminated next-factor authentication")
+                .await?;
             seq = response_seq;
-            self.writer
-                .set_compressed_sequence(self.reader.compressed_sequence());
             // Both currently installed external handlers issue PASSWORD_USED_YES.
             used_password = true;
             if !self
