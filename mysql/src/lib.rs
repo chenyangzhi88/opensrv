@@ -882,6 +882,11 @@ pub trait AsyncMysqlShim<W: Send>: Send + Sync {
         }
     }
 
+    /// Return whether this packet needs a LOCAL INFILE admission poll.
+    fn needs_local_infile_preflight(&self, _query: &[u8], _client_supports_local: bool) -> bool {
+        true
+    }
+
     /// Called before LOCAL admission on the same command owner. The default
     /// handles no attributes; an attribute-capable LOCAL consumer must retain
     /// the actual command payload, not a Session name map.
@@ -2315,24 +2320,26 @@ where
         }
         let q = bindings.suffix();
         let results = QueryResultWriter::new(&mut self.writer, false, self.client_capabilities);
-        let preflight = self.shim.preflight_local_infile_with_bindings(
-            &bindings,
-            self.client_capabilities
-                .contains(CapabilityFlags::CLIENT_LOCAL_FILES),
-            results,
-        );
-        let admission = match poll_command_response(
-            &mut self.reader,
-            preflight,
-            "peer terminated connection while query was running",
-        )
-        .await
-        {
-            CommandResponseOutcome::Completed(result) => result?,
-            CommandResponseOutcome::Peer(error) => {
-                self.shim.on_query_cancelled().await?;
-                return Err(error.into());
+        let client_supports_local = self.client_capabilities.contains(CapabilityFlags::CLIENT_LOCAL_FILES);
+        let admission = if self.shim.needs_local_infile_preflight(q, client_supports_local) {
+            let preflight = self.shim.preflight_local_infile_with_bindings(
+                &bindings, client_supports_local, results,
+            );
+            match poll_command_response(
+                &mut self.reader,
+                preflight,
+                "peer terminated connection while query was running",
+            )
+            .await
+            {
+                CommandResponseOutcome::Completed(result) => result?,
+                CommandResponseOutcome::Peer(error) => {
+                    self.shim.on_query_cancelled().await?;
+                    return Err(error.into());
+                }
             }
+        } else {
+            LocalInfilePreflight::Continue(results)
         };
         match admission {
             LocalInfilePreflight::Request { filename, results } => {
