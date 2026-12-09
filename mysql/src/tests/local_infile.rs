@@ -489,7 +489,7 @@ async fn oversized_local_infile_is_drained_and_the_next_command_is_read() {
     query.extend_from_slice(b"LOAD DATA LOCAL INFILE 'rows.tsv' INTO TABLE rows");
     let mut input = framed(0, &query);
     input.extend(framed(2, &[b'a'; 80]));
-    input.extend(framed(3, &[b'b'; 80]));
+    input.extend(framed(3, &[b'b'; 129]));
     input.extend(framed(4, &[]));
     input.extend(framed(0, &[0x0e]));
 
@@ -514,6 +514,45 @@ async fn oversized_local_infile_is_drained_and_the_next_command_is_read() {
     assert_eq!(data_packets.load(Ordering::Relaxed), 1);
     assert_eq!(aborts.load(Ordering::Relaxed), 1);
     assert_eq!(ends.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn local_infile_accepts_total_larger_than_max_allowed_packet() {
+    let shim = LocalInfileShim::default();
+    let starts = Arc::clone(&shim.starts);
+    let data_packets = Arc::clone(&shim.data_packets);
+    let aborts = Arc::clone(&shim.aborts);
+    let ends = Arc::clone(&shim.ends);
+
+    let mut query = vec![0x03];
+    query.extend_from_slice(b"LOAD DATA LOCAL INFILE 'rows.tsv' INTO TABLE rows");
+    let mut input = framed(0, &query);
+    input.extend(framed(2, &[b'a'; 80]));
+    input.extend(framed(3, &[b'b'; 80]));
+    input.extend(framed(4, &[]));
+    input.extend(framed(0, &[0x0e]));
+
+    let mut intermediary = AsyncMysqlIntermediary {
+        client_capabilities: CapabilityFlags::CLIENT_LOCAL_FILES,
+        process_use_statement_on_query: false,
+        reject_connection_on_dbname_absence: false,
+        shim,
+        reader: PacketReader::new(input.as_slice()),
+        writer: PacketWriter::new(tokio::io::sink()),
+        zstd_compression_level: 0,
+        secure_transport: false,
+        uncompressed_allowed: true,
+    };
+
+    intermediary.run_commands().await.unwrap();
+    assert_eq!(
+        intermediary.shim.commands_received, 2,
+        "PING was read after the upload"
+    );
+    assert_eq!(starts.load(Ordering::Relaxed), 1);
+    assert_eq!(data_packets.load(Ordering::Relaxed), 2);
+    assert_eq!(aborts.load(Ordering::Relaxed), 0);
+    assert_eq!(ends.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]

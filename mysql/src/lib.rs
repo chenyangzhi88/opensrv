@@ -2430,17 +2430,14 @@ where
         let mut expected_local_infile_seq = results.writer.sequence();
         reader.set_compressed_sequence(results.writer.compressed_sequence());
         let max_allowed_packet = shim.max_allowed_packet();
-        let mut received = 0usize;
         let mut exceeds_limit = false;
         let mut last_local_infile_seq;
-        // An oversized LOCAL INFILE transfer is recoverable only after
-        // consuming its terminating empty packet. Individual protocol
-        // frames remain bounded by MySQL's 24-bit packet format while
-        // the aggregate uses max_allowed_packet below.
+        // Drain the exchange through its empty terminator after an oversized
+        // upload packet so the next command begins at the correct sequence.
         reader.set_max_allowed_packet(max_allowed_packet.max(U24_MAX));
         loop {
             let next_packet = reader
-                .next_async_in_exchange_with_idle(
+                .next_local_infile_packet(
                     expected_local_infile_seq,
                     reader.network_read_timeout()?,
                 )
@@ -2467,13 +2464,7 @@ where
             if packet.is_empty() {
                 break;
             }
-            match received.checked_add(packet.len()) {
-                Some(total) => {
-                    received = total;
-                    exceeds_limit |= received > max_allowed_packet;
-                }
-                None => exceeds_limit = true,
-            }
+            exceeds_limit |= packet.len() > max_allowed_packet;
             if !exceeds_limit {
                 if let Err(error) = shim.on_local_infile_data(&packet).await {
                     reader.set_max_allowed_packet(max_allowed_packet);

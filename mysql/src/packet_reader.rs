@@ -586,21 +586,56 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
         check_sequence(packet, expected)
     }
 
+    pub(crate) async fn next_local_infile_packet(
+        &mut self,
+        expected: u8,
+        idle: Option<std::time::Duration>,
+    ) -> io::Result<Option<(u8, Packet)>> {
+        self.new_command_in_progress = false;
+        let packet = if let Some(packet) = self.deferred_packet.take() {
+            Some(packet)
+        } else {
+            self.next_async_packet(idle, true).await?
+        };
+        if let Some((sequence, _)) = &packet {
+            if *sequence != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("MySQL packet out of order: received {sequence}, expected {expected}"),
+                ));
+            }
+        }
+        Ok(packet)
+    }
+
     pub(crate) async fn next_async_with_idle_timeout(
         &mut self,
         idle: Option<std::time::Duration>,
+    ) -> io::Result<Option<(u8, Packet)>> {
+        self.next_async_packet(idle, false).await
+    }
+
+    async fn next_async_packet(
+        &mut self,
+        idle: Option<std::time::Duration>,
+        local_infile: bool,
     ) -> io::Result<Option<(u8, Packet)>> {
         loop {
             let last_buffer_size = self.unread().len();
             // The compression envelope is a transport chunk, not the logical
             // packet bound. Its decoded stream uses the same length gate.
-            if encoded_packet_exceeds_limit(self.unread(), self.max_allowed_packet) {
+            if !local_infile && encoded_packet_exceeds_limit(self.unread(), self.max_allowed_packet) {
                 return Err(packet_too_large());
             }
             if !self.unread().is_empty() {
-                match packet_layout(self.unread()) {
+                let layout = if local_infile {
+                    frame_layout(self.unread())
+                } else {
+                    packet_layout(self.unread())
+                };
+                match layout {
                     Ok((offset, length, final_sequence)) => {
-                        let (payload, allocation) = if length < U24_MAX {
+                        let (payload, allocation) = if local_infile || length < U24_MAX {
                             (
                                 self.bytes.slice(self.head + 4..self.head + offset),
                                 self.allocation.clone(),
@@ -898,6 +933,18 @@ pub(crate) fn packet(i: NomBytes) -> nom::IResult<NomBytes, (u8, Packet)> {
         join_payload(&i.as_ref()[..offset], length)
     };
     Ok((NomBytes(i.0.slice(offset..)), (sequence, Packet::from_bytes(payload))))
+}
+
+fn frame_layout(bytes: &[u8]) -> Result<(usize, usize, u8), nom::Err<()>> {
+    let Some(header) = bytes.get(..4) else {
+        return Err(nom::Err::Incomplete(Needed::new(4 - bytes.len())));
+    };
+    let length = usize::from(header[0]) | (usize::from(header[1]) << 8) | (usize::from(header[2]) << 16);
+    let end = 4 + length;
+    if bytes.len() < end {
+        return Err(nom::Err::Incomplete(Needed::new(end - bytes.len())));
+    }
+    Ok((end, length, header[3]))
 }
 
 fn packet_layout(bytes: &[u8]) -> Result<(usize, usize, u8), nom::Err<()>> {
