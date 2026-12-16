@@ -162,6 +162,12 @@ impl ParsedBindings<'_> {
     pub fn execute_flags(&self) -> u8 {
         self.execute_flags
     }
+    /// MySQL sql_prepare.cc tests only CURSOR_TYPE_READ_ONLY. The other
+    /// bits do not change cursor selection, including unknown future flags.
+    pub fn cursor_requested(&self) -> bool {
+        self.execute_flags & crate::myc::constants::CursorType::CURSOR_TYPE_READ_ONLY.bits() != 0
+    }
+
     pub fn has_named_values(&self) -> bool {
         self.slots.as_slice().iter().any(|slot| slot.name.is_some())
     }
@@ -215,12 +221,13 @@ impl<'a> ParsedBindings<'a> {
             }
         }
         for (ordinal, slot) in self.slots.as_slice().iter().take(count).enumerate() {
+            let long_data = self.long_data.and_then(|data| data.get(&(ordinal as u16)));
             if self.has_new_types {
                 let types = self
                     .bound_types
                     .as_deref_mut()
                     .ok_or_else(|| error(BindErrorPhase::PlaceholderType, "missing statement"))?;
-                types[ordinal] = if valid_placeholder_type(slot.type_code) {
+                types[ordinal] = if valid_placeholder_type(slot.type_code, long_data.is_some()) {
                     (slot.type_code, slot.unsigned)
                 } else {
                     (243, false)
@@ -231,13 +238,13 @@ impl<'a> ParsedBindings<'a> {
                 .as_deref()
                 .ok_or_else(|| error(BindErrorPhase::PlaceholderType, "missing statement"))?;
             let (code, unsigned) = types.get(ordinal).copied().unwrap_or((243, false));
-            if self.has_new_types && !valid_placeholder_type(code) {
+            if self.has_new_types && !valid_placeholder_type(code, long_data.is_some()) {
                 return Err(error(
                     BindErrorPhase::PlaceholderType,
                     "invalid placeholder type",
                 ));
             }
-            if !slot.is_null && (!valid_placeholder_type(code) || matches!(code, 6 | 9)) {
+            if !slot.is_null && (!valid_placeholder_type(code, long_data.is_some()) || matches!(code, 6 | 9)) {
                 // Native source admission accepts NULL/INT24, but its actual
                 // non-NULL setter has no value case; NO_VALUE fails 1210.
                 return Err(error(
@@ -254,8 +261,7 @@ impl<'a> ParsedBindings<'a> {
             // The framing phase short-circuits NULL first. The subsequent
             // native Item setter instead honors the actual LONG_DATA_VALUE
             // state before the packet NULL bit, using the same statement.
-            let long_data = self.long_data.and_then(|data| data.get(&(ordinal as u16)));
-            if long_data.is_some() && !(249..=254).contains(&code) {
+            if long_data.is_some() && !long_data_type(code) {
                 return Err(error(
                     BindErrorPhase::PlaceholderType,
                     "invalid long-data source type",
@@ -539,7 +545,7 @@ impl<'a> SlotLayout<'a, '_> {
                     return Err(error(BindErrorPhase::Framing, "unsupported BOOL parameter"));
                 }
                 if let Some(data) = data {
-                    if !(249..=254).contains(&code) {
+                    if !long_data_type(code) {
                         return Err(error(
                             BindErrorPhase::Framing,
                             "invalid long-data source type",
@@ -653,6 +659,10 @@ fn raw_payload<'a>(input: &mut &'a [u8], code: u16) -> Result<&'a [u8], BindErro
         },
     )
 }
-fn valid_placeholder_type(code: u16) -> bool {
+fn long_data_type(code: u16) -> bool {
+    (249..=254).contains(&code)
+}
+
+fn valid_placeholder_type(code: u16, _long_data: bool) -> bool {
     matches!(code, 0..=12 | 15 | 245 | 246 | 249..=254)
 }

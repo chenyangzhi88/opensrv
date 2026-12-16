@@ -680,3 +680,34 @@ fn signed_unsigned_integer_carriers_use_actual_width_without_losing_raw_bits() {
         }
     }
 }
+
+#[test]
+fn long_data_matches_mysql_8_0_46_blob_and_string_range() {
+    for code in 249..=254u8 {
+        let mut statement = StatementData { params: 1, ..Default::default() };
+        statement.long_data.insert(0, crate::LongData { bytes: b"payload".to_vec(), allocation: None });
+        for null_bit in [0, 1] {
+            let input = [null_bit, 1, code, 0];
+            let values = legacy(&input, &mut statement).parse().expect("long data type");
+            assert_eq!(values[0].coltype as u8, code);
+            assert!(values[0].is_long_data);
+            assert_eq!(values[0].value.into_inner(), ValueInner::Bytes(b"payload"));
+        }
+    }
+    for code in [15u8, 245, 255] {
+        let mut statement = StatementData { params: 1, ..Default::default() };
+        statement.long_data.insert(0, crate::LongData { bytes: b"payload".to_vec(), allocation: None });
+        let input = [0, 1, code, 0];
+        assert!(legacy(&input, &mut statement).parse().is_err(), "MySQL 8.0.46 rejects long data type {code}");
+    }
+}
+
+#[test]
+fn cursor_request_uses_only_the_read_only_bit() {
+    for flags in [0, 1, 2, 3, 4, 5, 0x80, 0x81, 0xff] {
+        let mut statement = StatementData::default();
+        let bindings = ParamParser::execute(&[], &mut statement, false, flags, Some(admission()))
+            .parse_bindings().expect("cursor flags");
+        assert_eq!(bindings.cursor_requested(), flags & 1 != 0);
+    }
+}

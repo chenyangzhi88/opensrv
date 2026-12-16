@@ -3155,7 +3155,7 @@ where
             self.writer.flush_all().await?;
             return Ok(());
         }
-        if !named && flags & myc::constants::CursorType::CURSOR_TYPE_READ_ONLY.bits() != 0 {
+        if !named && bindings.cursor_requested() {
             let outcome = {
                 let writer =
                     QueryResultWriter::new(&mut self.writer, true, self.client_capabilities);
