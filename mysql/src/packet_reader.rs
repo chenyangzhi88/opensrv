@@ -463,12 +463,21 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
         if start.saturating_add(decoded_length) > self.max_allowed_packet.saturating_add(U24_MAX + 8) {
             return Err(compressed_packet_too_large());
         }
+        // Grow only on a capacity crossing. Doubling the *used* length on
+        // every frame forces a new allocation even with ample spare space.
+        let required = start + decoded_length;
+        let target = if required <= self.bytes.len() || start == 0 {
+            required.max(1)
+        } else {
+            required.checked_next_power_of_two().unwrap_or(required)
+                .min(self.max_allowed_packet.saturating_add(U24_MAX + 8))
+        };
         let mut output = ReadBufferGuard::new(
             &mut self.bytes,
             &mut self.head,
             &mut self.allocation,
             self.admission.as_ref(),
-            (start + decoded_length).max(start.saturating_mul(2)).max(1),
+            target,
         )?;
         output.buffer.resize(output.initialized + decoded_length, 0);
         let decoded = output.remaining();

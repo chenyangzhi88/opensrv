@@ -810,3 +810,31 @@ async fn exhausted_large_command_releases_its_buffer_on_the_next_read() {
     drop(small);
     assert_eq!(bytes.try_into_mut().unwrap().capacity(), PACKET_BUFFER_SIZE);
 }
+
+#[tokio::test]
+async fn compressed_continuations_reassemble_across_many_outer_frames() {
+    // The 1 MiB outer frames deliberately split classic headers. Exercise
+    // both the 16 MiB boundary and the larger zstd exchange.
+    for (zstd, expected) in [(true, 67_108_851), (false, U24_MAX + 13)] {
+        let mut plain = mock_packet(bytes::Bytes::from(vec![b'X'; expected]), 0);
+        let mut wire = Vec::new();
+        let mut seq = 0;
+        while !plain.is_empty() {
+            let chunk = plain.split_to(plain.len().min(1024 * 1024));
+            wire.extend(compression_frame(seq, &chunk, zstd));
+            seq += 1;
+        }
+        let mut reader = PacketReader::new(wire.as_slice());
+        reader.set_max_allowed_packet(expected);
+        if zstd {
+            reader.enable_zstd_compression();
+        } else {
+            reader.enable_compression();
+        }
+        let (last, packet) = reader.next_async().await.unwrap().unwrap();
+        assert_eq!(usize::from(last), expected / U24_MAX);
+        assert_eq!(reader.compressed_sequence(), seq);
+        assert_eq!(packet.len(), expected);
+        assert!(packet.iter().all(|&byte| byte == b'X'));
+    }
+}
