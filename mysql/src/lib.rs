@@ -2191,25 +2191,47 @@ where
                 break;
             }
             let packet = {
-                let read = self.reader.next_async_new_command(self.shim.idle_timeout());
-                tokio::pin!(read);
-                match if B::HAS_IMMEDIATE_SHUTDOWN_CHECK {
-                    poll_once(read.as_mut()).await
-                } else {
-                    Poll::Pending
-                } {
-                    Poll::Ready(result) => result.map_err(B::Error::from)?,
-                    Poll::Pending => {
-                        let finish_idle = self.shim.begin_idle_wait();
-                        let result = tokio::select! {
-                            biased;
-                            _ = &mut shutdown => None,
-                            result = &mut read => Some(result),
-                        };
-                        finish_idle();
-                        let Some(result) = result else { break };
-                        result.map_err(B::Error::from)?
+                let result = {
+                    let read = self.reader.next_async_new_command(self.shim.idle_timeout());
+                    tokio::pin!(read);
+                    match if B::HAS_IMMEDIATE_SHUTDOWN_CHECK {
+                        poll_once(read.as_mut()).await
+                    } else {
+                        Poll::Pending
+                    } {
+                        Poll::Ready(result) => result,
+                        Poll::Pending => {
+                            let finish_idle = self.shim.begin_idle_wait();
+                            let result = tokio::select! {
+                                biased;
+                                _ = &mut shutdown => None,
+                                result = &mut read => Some(result),
+                            };
+                            finish_idle();
+                            let Some(result) = result else { break };
+                            result
+                        }
                     }
+                };
+                match result {
+                    Ok(packet) => packet,
+                    Err(error) if packet_reader::is_packet_too_large_error(&error) => {
+                        let (seq, compressed_seq) = packet_reader::packet_too_large_reply_sequences(
+                            &error,
+                            self.reader.compressed_sequence(),
+                        );
+                        self.writer.set_seq(seq);
+                        self.writer.set_compressed_sequence(compressed_seq);
+                        writers::write_err(
+                            ErrorKind::ER_NET_PACKET_TOO_LARGE,
+                            b"Got a packet bigger than 'max_allowed_packet' bytes",
+                            &mut self.writer,
+                        )
+                        .await?;
+                        self.writer.flush_all().await?;
+                        break;
+                    }
+                    Err(error) => return Err(B::Error::from(error)),
                 }
             };
             let Some((seq, packet)) = packet else {

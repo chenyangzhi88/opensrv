@@ -547,3 +547,42 @@ async fn preencoded_packets_share_the_response_buffer_and_advance_sequence() {
     drop(writer);
     assert_eq!(output, [prefix.as_slice(), b"\x03\0\0\x03row"].concat());
 }
+
+#[tokio::test]
+async fn streaming_compressed_write_avoids_duplicate_plain_buffer_at_u24_boundary() {
+    for zstd in [false, true] {
+        let payload = vec![b'a'; crate::U24_MAX];
+        // Tight admission cap: enough for the 16 MiB packet buffer (next_power_of_two = 16 MiB)
+        // plus compressed output, but far below the 32 MiB+ that a second plain copy would need.
+        let ledger = Arc::new(Mutex::new((0, 20 * 1024 * 1024, 0, false)));
+        let mut output = Vec::new();
+        let mut writer = PacketWriter::new(&mut output);
+        writer.set_allocation_admission(Some(packet_capacity_admission(&ledger)));
+        if zstd {
+            writer.enable_zstd_compression(3);
+        } else {
+            writer.enable_compression();
+        }
+        writer.set_seq(255);
+        writer.write_all(&payload).unwrap();
+        writer.end_packet().await.unwrap();
+        writer.flush_all().await.unwrap();
+        assert_eq!(writer.sequence(), 1);
+        assert_eq!(writer.compressed_sequence(), 2);
+        drop(writer);
+        assert_eq!(ledger.lock().unwrap().0, 0);
+
+        let mut reader = crate::packet_reader::PacketReader::new(output.as_slice());
+        reader.set_max_allowed_packet(crate::U24_MAX);
+        if zstd {
+            reader.enable_zstd_compression();
+        } else {
+            reader.enable_compression();
+        }
+        let (last, actual) = reader.next_async_in_exchange(255).await.unwrap().unwrap();
+        assert_eq!(last, 0);
+        assert_eq!(actual.len(), payload.len());
+        assert!(actual.iter().all(|&b| b == b'a'));
+        assert!(reader.next_async().await.unwrap().is_none());
+    }
+}

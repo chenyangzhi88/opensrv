@@ -449,8 +449,14 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
         if compressed_len == 0 {
             return Err(invalid_compressed_frame());
         }
-        if compressed_len > self.max_allowed_packet || uncompressed_len > self.max_allowed_packet {
-            return Err(compressed_packet_too_large());
+        let max_frame = self.max_allowed_packet.saturating_add(4);
+        let decoded_check = if uncompressed_len == 0 {
+            compressed_len
+        } else {
+            uncompressed_len
+        };
+        if decoded_check > max_frame {
+            return Err(compressed_packet_too_large_for_input(self.unread()));
         }
         self.fill_compressed(7 + compressed_len, None).await?;
         let payload = &self.compressed_bytes[7..];
@@ -461,7 +467,7 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
         };
         let start = self.unread().len();
         if start.saturating_add(decoded_length) > self.max_allowed_packet.saturating_add(U24_MAX + 8) {
-            return Err(compressed_packet_too_large());
+            return Err(compressed_packet_too_large_for_input(self.unread()));
         }
         // Grow only on a capacity crossing. Doubling the *used* length on
         // every frame forces a new allocation even with ample spare space.
@@ -634,7 +640,7 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
             // The compression envelope is a transport chunk, not the logical
             // packet bound. Its decoded stream uses the same length gate.
             if !local_infile && encoded_packet_exceeds_limit(self.unread(), self.max_allowed_packet) {
-                return Err(packet_too_large());
+                return Err(packet_too_large_for_input(self.unread()));
             }
             if !self.unread().is_empty() {
                 let layout = if local_infile {
@@ -773,10 +779,90 @@ pub(crate) fn encoded_packet_exceeds_limit(input: &[u8], max_allowed_packet: usi
     }
 }
 
+#[derive(Debug)]
+struct PacketTooLargeError {
+    compressed: bool,
+    next_seq: u8,
+}
+
+impl std::fmt::Display for PacketTooLargeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.compressed {
+            f.write_str("compressed MySQL packet exceeds max_allowed_packet")
+        } else {
+            f.write_str("MySQL packet exceeds max_allowed_packet")
+        }
+    }
+}
+
+impl std::error::Error for PacketTooLargeError {}
+
+pub(crate) fn is_packet_too_large_error(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|inner| inner.is::<PacketTooLargeError>())
+}
+
+pub(crate) fn packet_too_large_reply_sequences(err: &io::Error, compressed_seq: u8) -> (u8, u8) {
+    match err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<PacketTooLargeError>())
+    {
+        Some(error) => (
+            error.next_seq,
+            if error.compressed {
+                compressed_seq.wrapping_add(1)
+            } else {
+                compressed_seq
+            },
+        ),
+        None => (1, compressed_seq),
+    }
+}
+
+fn packet_too_large_next_seq(input: &[u8]) -> u8 {
+    let mut offset = 0usize;
+    let mut last_seq = 0u8;
+    loop {
+        let Some(header) = input.get(offset..offset.saturating_add(4)) else {
+            return last_seq.wrapping_add(1);
+        };
+        last_seq = header[3];
+        let chunk_len = usize::from(header[0])
+            | (usize::from(header[1]) << 8)
+            | (usize::from(header[2]) << 16);
+        if chunk_len < crate::U24_MAX {
+            return last_seq.wrapping_add(1);
+        }
+        let Some(next) = offset
+            .checked_add(4)
+            .and_then(|offset| offset.checked_add(chunk_len))
+        else {
+            return last_seq.wrapping_add(1);
+        };
+        if input.len() < next {
+            return last_seq.wrapping_add(1);
+        }
+        offset = next;
+    }
+}
+
 fn packet_too_large() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "MySQL packet exceeds max_allowed_packet",
+        PacketTooLargeError {
+            compressed: false,
+            next_seq: 1,
+        },
+    )
+}
+
+fn packet_too_large_for_input(input: &[u8]) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        PacketTooLargeError {
+            compressed: false,
+            next_seq: packet_too_large_next_seq(input),
+        },
     )
 }
 
@@ -792,10 +878,13 @@ fn invalid_compressed_frame() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid compressed MySQL frame")
 }
 
-fn compressed_packet_too_large() -> io::Error {
+fn compressed_packet_too_large_for_input(input: &[u8]) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
-        "compressed MySQL packet exceeds max_allowed_packet",
+        PacketTooLargeError {
+            compressed: true,
+            next_seq: packet_too_large_next_seq(input),
+        },
     )
 }
 

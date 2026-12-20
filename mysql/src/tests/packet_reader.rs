@@ -838,3 +838,47 @@ async fn compressed_continuations_reassemble_across_many_outer_frames() {
         assert!(packet.iter().all(|&byte| byte == b'X'));
     }
 }
+
+#[tokio::test]
+async fn packet_too_large_error_reports_typed_sentinel_and_reply_sequences() {
+    let plain = mock_packet(bytes::Bytes::from_static(b"12345"), 0);
+    let mut reader = PacketReader::new(plain.as_ref());
+    reader.set_max_allowed_packet(4);
+    let err = reader
+        .next_async_new_command(None)
+        .await
+        .err()
+        .expect("expected packet too large error");
+    assert!(crate::packet_reader::is_packet_too_large_error(&err));
+    assert_eq!(
+        crate::packet_reader::packet_too_large_reply_sequences(&err, reader.compressed_sequence()),
+        (1, 0)
+    );
+
+    // Compressed envelope whose decoded frame exceeds max_allowed_packet + 4 before decoding.
+    let encoded = [5, 0, 0, 0, b'1', b'2', b'3', b'4', b'5'];
+    let frame = compression_frame(0, &encoded, false);
+    let mut reader = PacketReader::new(frame.as_slice());
+    reader.set_max_allowed_packet(4);
+    reader.enable_compression();
+    let err = reader
+        .next_async_new_command(None)
+        .await
+        .err()
+        .expect("expected packet too large error");
+    assert!(crate::packet_reader::is_packet_too_large_error(&err));
+    assert_eq!(
+        crate::packet_reader::packet_too_large_reply_sequences(&err, reader.compressed_sequence()),
+        (1, 1)
+    );
+
+    // Exact boundary in compressed mode (4-byte payload + 4-byte classic header = 8 bytes) succeeds.
+    let exact = [4, 0, 0, 0, b'1', b'2', b'3', b'4'];
+    let frame = compression_frame(0, &exact, false);
+    let mut reader = PacketReader::new(frame.as_slice());
+    reader.set_max_allowed_packet(4);
+    reader.enable_compression();
+    let (seq, packet) = reader.next_async_new_command(None).await.unwrap().unwrap();
+    assert_eq!(seq, 0);
+    assert_eq!(packet.as_ref(), b"1234");
+}
