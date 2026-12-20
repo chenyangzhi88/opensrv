@@ -674,7 +674,18 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
             let minimum = self.network_buffer_length()?;
             let partial = !self.unread().is_empty();
             let target = calc_new_buf_size_with_minimum(last_buffer_size, minimum);
-            let target = if target <= last_buffer_size { last_buffer_size * 2 } else { target };
+            // Once the large buffer is full, keep the growth target fixed
+            // until that capacity has actually been filled. Doubling the
+            // unread length on every short read recopies the packet prefix
+            // even while the previous allocation still has ample room.
+            let target = if target <= last_buffer_size {
+                last_buffer_size
+                    .checked_add(1)
+                    .and_then(usize::checked_next_power_of_two)
+                    .ok_or_else(packet_too_large)?
+            } else {
+                target
+            };
             let mut buffer = ReadBufferGuard::new(
                 &mut self.bytes,
                 &mut self.head,

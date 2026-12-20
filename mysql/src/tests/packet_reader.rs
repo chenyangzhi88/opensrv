@@ -585,6 +585,32 @@ fn mock_packet(mut data: bytes::Bytes, start_seq: u8) -> bytes::Bytes {
 }
 
 #[tokio::test]
+async fn short_reads_reuse_admitted_packet_capacity_until_full() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncWriteExt;
+
+    const MIB: usize = 1 << 20;
+    let payload = bytes::Bytes::from(vec![0x5a; 3 * MIB]);
+    let frame = mock_packet(payload.clone(), 0);
+    let (mut sender, socket) = tokio::io::duplex(32 * 1024);
+    let mut reader = PacketReader::new(socket);
+    let admissions = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&admissions);
+    reader.set_allocation_admission(Some(Arc::new(move |size| {
+        if size > MIB {
+            recorded.lock().unwrap().push(size);
+        }
+        Ok(Arc::new(()))
+    })));
+    let (sent, received) = tokio::join!(sender.write_all(&frame), reader.next_async());
+    sent.unwrap();
+    let (sequence, packet) = received.unwrap().unwrap();
+    assert_eq!(sequence, 0);
+    assert_eq!(packet.as_ref(), payload.as_ref());
+    assert_eq!(*admissions.lock().unwrap(), [2 * MIB, 4 * MIB]);
+}
+
+#[tokio::test]
 async fn test_various_packet_size() {
     // test for off by one, and off by header size(3 bytes for length and 1 for seq num)
     let testcases = [
