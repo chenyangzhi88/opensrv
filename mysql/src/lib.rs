@@ -940,6 +940,11 @@ pub trait AsyncMysqlShim<W: Send>: Send + Sync {
         std::future::pending()
     }
 
+    /// Observe only an actual pending read between commands.
+    fn begin_idle_wait(&self) -> impl FnOnce() + Send + 'static {
+        || {}
+    }
+
     /// Maximum time to wait between commands. `None` disables protocol-owned
     /// idle timeout handling.
     fn idle_timeout(&self) -> Option<std::time::Duration> {
@@ -2194,11 +2199,17 @@ where
                     Poll::Pending
                 } {
                     Poll::Ready(result) => result.map_err(B::Error::from)?,
-                    Poll::Pending => tokio::select! {
-                        biased;
-                        _ = &mut shutdown => break,
-                        result = &mut read => result.map_err(B::Error::from)?,
-                    },
+                    Poll::Pending => {
+                        let finish_idle = self.shim.begin_idle_wait();
+                        let result = tokio::select! {
+                            biased;
+                            _ = &mut shutdown => None,
+                            result = &mut read => Some(result),
+                        };
+                        finish_idle();
+                        let Some(result) = result else { break };
+                        result.map_err(B::Error::from)?
+                    }
                 }
             };
             let Some((seq, packet)) = packet else {
