@@ -568,7 +568,7 @@ async fn streaming_compressed_write_avoids_duplicate_plain_buffer_at_u24_boundar
         writer.end_packet().await.unwrap();
         writer.flush_all().await.unwrap();
         assert_eq!(writer.sequence(), 1);
-        assert_eq!(writer.compressed_sequence(), 2);
+        assert_eq!(writer.compressed_sequence(), 5);
         drop(writer);
         assert_eq!(ledger.lock().unwrap().0, 0);
 
@@ -583,6 +583,185 @@ async fn streaming_compressed_write_avoids_duplicate_plain_buffer_at_u24_boundar
         assert_eq!(last, 0);
         assert_eq!(actual.len(), payload.len());
         assert!(actual.iter().all(|&b| b == b'a'));
+        assert!(reader.next_async().await.unwrap().is_none());
+    }
+}
+
+struct RecordingChunksWriter {
+    chunks: Arc<Mutex<Vec<Vec<u8>>>>,
+}
+
+impl AsyncWrite for RecordingChunksWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.chunks.lock().unwrap().push(buf.to_vec());
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+fn moderately_compressible_payload(len: usize) -> Vec<u8> {
+    let mut state: u32 = 0x1234_5678;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        for _ in 0..16 {
+            if out.len() == len {
+                break;
+            }
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            out.push((state & 0xff) as u8);
+        }
+        let zeros = 16.min(len - out.len());
+        out.resize(out.len() + zeros, 0);
+    }
+    out
+}
+
+fn assert_contiguous_bounded_compressed_frames(chunks: &[Vec<u8>]) -> Vec<u8> {
+    use byteorder::{ByteOrder, LittleEndian};
+
+    let mut chunk_ranges = Vec::with_capacity(chunks.len());
+    let mut wire = Vec::new();
+    for chunk in chunks {
+        let start = wire.len();
+        wire.extend_from_slice(chunk);
+        chunk_ranges.push(start..wire.len());
+    }
+
+    let mut pos = 0usize;
+    let mut compressed_frames = 0usize;
+    while pos < wire.len() {
+        assert!(
+            pos + 7 <= wire.len(),
+            "truncated compressed header at byte {pos}"
+        );
+        let wire_len = LittleEndian::read_u24(&wire[pos..pos + 3]) as usize;
+        let uncompressed_len = LittleEndian::read_u24(&wire[pos + 4..pos + 7]) as usize;
+        let frame_start = pos;
+        let frame_end = pos + 7 + wire_len;
+        assert!(
+            frame_end <= wire.len(),
+            "truncated compressed frame at byte {pos}"
+        );
+        if uncompressed_len > 0 {
+            compressed_frames += 1;
+            assert!(
+                frame_end - frame_start <= 16_384,
+                "compressed outer frame {} bytes exceeded TLS record limit 16384",
+                frame_end - frame_start
+            );
+            let containing = chunk_ranges
+                .iter()
+                .find(|range| range.start <= frame_start && frame_end <= range.end);
+            let containing = containing.unwrap_or_else(|| {
+                panic!(
+                    "compressed outer frame {frame_start}..{frame_end} was split across writes"
+                )
+            });
+            assert!(
+                containing.len() <= 16_384,
+                "write chunk {} containing compressed frame exceeded TLS record limit 16384",
+                containing.len()
+            );
+        }
+        pos = frame_end;
+    }
+    assert!(
+        compressed_frames > 0,
+        "expected at least one compressed outer frame"
+    );
+    wire
+}
+
+#[tokio::test]
+async fn compressed_frames_are_written_contiguously_and_bounded_to_tls_record_limit() {
+    let big_uniform = vec![b'X'; crate::U24_MAX];
+    let moderate_large = moderately_compressible_payload(128 * 1024);
+    let moderate_buffered = moderately_compressible_payload(48 * 1024);
+
+    for zstd in [false, true] {
+        for buffered in [false, true] {
+            for payload in [&big_uniform, &moderate_large] {
+                let chunks = Arc::new(Mutex::new(Vec::new()));
+                let mut writer = PacketWriter::new(RecordingChunksWriter {
+                    chunks: Arc::clone(&chunks),
+                });
+                writer.set_buffer_responses(buffered);
+                if zstd {
+                    writer.enable_zstd_compression(3);
+                } else {
+                    writer.enable_compression();
+                }
+                writer.set_seq(1);
+                writer.write_all(payload).unwrap();
+                writer.end_packet().await.unwrap();
+                writer.flush_all().await.unwrap();
+                drop(writer);
+
+                let wire = assert_contiguous_bounded_compressed_frames(&chunks.lock().unwrap());
+                let mut reader = crate::packet_reader::PacketReader::new(wire.as_slice());
+                reader.set_max_allowed_packet(crate::U24_MAX);
+                if zstd {
+                    reader.enable_zstd_compression();
+                } else {
+                    reader.enable_compression();
+                }
+                let (_, actual) = reader.next_async_in_exchange(1).await.unwrap().unwrap();
+                assert_eq!(actual.as_ref(), payload.as_slice());
+                assert!(reader.next_async().await.unwrap().is_none());
+            }
+        }
+
+        // Also exercise the buffered fast-path (offset > 0, capacity <= 64 KiB)
+        // when compressed output exceeds 16 KiB and must split into sub-frames.
+        let chunks = Arc::new(Mutex::new(Vec::new()));
+        let mut writer = PacketWriter::new(RecordingChunksWriter {
+            chunks: Arc::clone(&chunks),
+        });
+        writer.set_buffer_responses(true);
+        if zstd {
+            writer.enable_zstd_compression(3);
+        } else {
+            writer.enable_compression();
+        }
+        writer.set_seq(1);
+        writer.write_all(b"ok").unwrap();
+        writer.end_packet().await.unwrap();
+        writer.write_all(&moderate_buffered).unwrap();
+        writer.end_packet().await.unwrap();
+        writer.flush_all().await.unwrap();
+        drop(writer);
+
+        let wire = assert_contiguous_bounded_compressed_frames(&chunks.lock().unwrap());
+        let mut reader = crate::packet_reader::PacketReader::new(wire.as_slice());
+        reader.set_max_allowed_packet(crate::U24_MAX);
+        if zstd {
+            reader.enable_zstd_compression();
+        } else {
+            reader.enable_compression();
+        }
+        let (_, first) = reader.next_async_in_exchange(1).await.unwrap().unwrap();
+        assert_eq!(first.as_ref(), b"ok");
+        let (_, second) = reader.next_async_in_exchange(2).await.unwrap().unwrap();
+        assert_eq!(second.as_ref(), moderate_buffered.as_slice());
         assert!(reader.next_async().await.unwrap().is_none());
     }
 }

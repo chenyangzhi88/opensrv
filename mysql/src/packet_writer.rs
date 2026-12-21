@@ -181,8 +181,18 @@ impl<W> PacketWriter<W> {
 }
 
 const PACKET_HEADER_SIZE: usize = 4;
+const COMPRESSED_HEADER_SIZE: usize = 7;
 const MAX_RETAINED_PACKET_CAPACITY: usize = 64 * 1024;
 const RESPONSE_BUFFER_LIMIT: usize = 8 * 1024;
+/// Maximum compressed outer wire frame (`7 + compressed_len`) and buffered flush
+/// target in compressed mode. Keeping each flushed compressed write strictly
+/// under 8 KiB (including TLS record framing) guarantees it fits inside a single
+/// TLS record (16 KiB) and a single 8 KiB proxy/pipe read, preventing
+/// `libmysqlclient` async reads from suspending mid-frame.
+const MAX_COMPRESSED_WIRE_FRAME: usize = 7 * 1024;
+const MAX_COMPRESSED_SUBFRAME_PLAIN_LEN: usize =
+    MAX_COMPRESSED_WIRE_FRAME - COMPRESSED_HEADER_SIZE;
+const COMPRESSED_OUTER_FRAME_BUDGET: usize = 4 * 1024 * 1024;
 
 impl<W: AsyncWrite + Unpin> PacketWriter<W> {
     async fn write_network(&mut self, mut bytes: &[u8]) -> io::Result<()> {
@@ -217,16 +227,24 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
     }
 
     async fn write_completed(&mut self, header: &[u8], bytes: &[u8]) -> io::Result<()> {
+        let limit = if self.compression != CompressionAlgorithm::None {
+            MAX_COMPRESSED_WIRE_FRAME
+        } else {
+            RESPONSE_BUFFER_LIMIT
+        };
         let length = header.len() + bytes.len();
-        if self.buffer_responses && length < RESPONSE_BUFFER_LIMIT {
+        if self.buffer_responses && length <= limit {
             debug_assert_eq!(self.packet_builder.buffer.len(), self.ready_len);
+            if self.ready_len > 0 && self.ready_len + length > limit {
+                self.flush_completed().await?;
+            }
             self.packet_builder.reserve(length)?;
             if !header.is_empty() {
                 self.packet_builder.buffer.extend_from_slice(header);
             }
             self.packet_builder.buffer.extend_from_slice(bytes);
             self.ready_len += length;
-            if self.ready_len >= RESPONSE_BUFFER_LIMIT {
+            if self.ready_len >= limit {
                 self.flush_completed().await?;
             }
             return Ok(());
@@ -398,29 +416,37 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
                 FramePiece::Payload(&packet.as_slice()[offset..]),
             ];
             let plain_len = PACKET_HEADER_SIZE + payload_len;
-            let compressed = encode_compressed_pieces(
+            let mut compressed = encode_compressed_pieces(
                 self.compression,
                 self.zstd_level,
                 self.allocation_admission(),
                 &pieces,
             )?;
-            let use_compressed = compressed.as_slice().len() < plain_len;
-            let (wire_len, uncompressed_len) = if use_compressed {
-                (compressed.as_slice().len(), plain_len)
-            } else {
-                (plain_len, 0)
-            };
-            let mut header = [0u8; 7];
-            LittleEndian::write_u24(&mut header[..3], wire_len as u32);
-            header[3] = self.compressed_seq;
-            LittleEndian::write_u24(&mut header[4..], uncompressed_len as u32);
-            self.compressed_seq = self.compressed_seq.wrapping_add(1);
-            if use_compressed {
+            let compressed_len = compressed.as_slice().len() - COMPRESSED_HEADER_SIZE;
+            let use_compressed = compressed_len < plain_len;
+            if use_compressed && compressed.as_slice().len() <= MAX_COMPRESSED_WIRE_FRAME {
+                write_compressed_header(
+                    &mut compressed.as_mut_slice()[..COMPRESSED_HEADER_SIZE],
+                    compressed_len,
+                    self.compressed_seq,
+                    plain_len,
+                );
+                self.compressed_seq = self.compressed_seq.wrapping_add(1);
                 packet.buffer.truncate(offset);
                 self.packet_builder.restore_buffer(packet);
                 self.ready_len = offset;
-                return self.write_completed(&header, compressed.as_slice()).await;
+                return self.write_completed(&[], compressed.as_slice()).await;
             }
+            if use_compressed {
+                drop(compressed);
+                self.write_network(&packet.as_slice()[..offset]).await?;
+                return self
+                    .write_bounded_compressed_subframes(&pieces, plain_len)
+                    .await;
+            }
+            let mut header = [0u8; COMPRESSED_HEADER_SIZE];
+            write_compressed_header(&mut header, plain_len, self.compressed_seq, 0);
+            self.compressed_seq = self.compressed_seq.wrapping_add(1);
             let frame_len = header.len() + plain_len;
             if frame_len < RESPONSE_BUFFER_LIMIT {
                 let prefix_len = header.len() + PACKET_HEADER_SIZE;
@@ -456,29 +482,101 @@ impl<W: AsyncWrite + Unpin> PacketWriter<W> {
         }
 
         let mut cursor = ClassicFrameCursor::new(&packet.as_slice()[offset..], sequence);
-        while let Some((pieces, piece_count, plain_len)) = cursor.next_outer_frame() {
+        while let Some((pieces, piece_count, plain_len)) =
+            cursor.next_outer_frame(COMPRESSED_OUTER_FRAME_BUDGET)
+        {
             let pieces = &pieces[..piece_count];
-            let compressed = encode_compressed_pieces(
+            let mut compressed = encode_compressed_pieces(
                 self.compression,
                 self.zstd_level,
                 self.allocation_admission(),
                 pieces,
             )?;
-            let use_compressed = compressed.as_slice().len() < plain_len;
-            let (wire_len, uncompressed_len) = if use_compressed {
-                (compressed.as_slice().len(), plain_len)
-            } else {
-                (plain_len, 0)
-            };
-            let mut header = [0u8; 7];
-            LittleEndian::write_u24(&mut header[..3], wire_len as u32);
-            header[3] = self.compressed_seq;
-            LittleEndian::write_u24(&mut header[4..], uncompressed_len as u32);
-            self.compressed_seq = self.compressed_seq.wrapping_add(1);
+            let compressed_len = compressed.as_slice().len() - COMPRESSED_HEADER_SIZE;
+            let use_compressed = compressed_len < plain_len;
+            if use_compressed && compressed.as_slice().len() > MAX_COMPRESSED_WIRE_FRAME {
+                drop(compressed);
+                self.write_bounded_compressed_subframes(pieces, plain_len)
+                    .await?;
+                continue;
+            }
             if use_compressed {
-                self.write_completed(&header, compressed.as_slice()).await?;
+                write_compressed_header(
+                    &mut compressed.as_mut_slice()[..COMPRESSED_HEADER_SIZE],
+                    compressed_len,
+                    self.compressed_seq,
+                    plain_len,
+                );
+                self.compressed_seq = self.compressed_seq.wrapping_add(1);
+                self.write_completed(&[], compressed.as_slice()).await?;
             } else {
+                let mut header = [0u8; COMPRESSED_HEADER_SIZE];
+                write_compressed_header(&mut header, plain_len, self.compressed_seq, 0);
+                self.compressed_seq = self.compressed_seq.wrapping_add(1);
                 self.write_completed_pieces(&header, pieces, plain_len)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn write_bounded_compressed_subframes(
+        &mut self,
+        pieces: &[FramePiece<'_>],
+        plain_len: usize,
+    ) -> io::Result<()> {
+        debug_assert!(plain_len > MAX_COMPRESSED_SUBFRAME_PLAIN_LEN);
+        let mut piece_idx = 0usize;
+        let mut piece_offset = 0usize;
+        let mut remaining_plain = plain_len;
+        while remaining_plain > 0 {
+            let mut sub_pieces = [FramePiece::Payload(&[]); 4];
+            let mut sub_count = 0usize;
+            let mut sub_plain_len = 0usize;
+            let mut budget = remaining_plain.min(MAX_COMPRESSED_SUBFRAME_PLAIN_LEN);
+            while budget > 0 {
+                let slice = &pieces[piece_idx].as_slice()[piece_offset..];
+                if slice.is_empty() {
+                    piece_idx += 1;
+                    piece_offset = 0;
+                    continue;
+                }
+                let take = slice.len().min(budget);
+                sub_pieces[sub_count] = FramePiece::Payload(&slice[..take]);
+                sub_count += 1;
+                sub_plain_len += take;
+                budget -= take;
+                piece_offset += take;
+                if piece_offset == pieces[piece_idx].as_slice().len() {
+                    piece_idx += 1;
+                    piece_offset = 0;
+                }
+            }
+            remaining_plain -= sub_plain_len;
+            let sub_pieces = &sub_pieces[..sub_count];
+            let mut compressed = encode_compressed_pieces(
+                self.compression,
+                self.zstd_level,
+                self.allocation_admission(),
+                sub_pieces,
+            )?;
+            let compressed_len = compressed.as_slice().len() - COMPRESSED_HEADER_SIZE;
+            let use_compressed = compressed_len < sub_plain_len;
+            if use_compressed {
+                debug_assert!(compressed.as_slice().len() <= MAX_COMPRESSED_WIRE_FRAME);
+                write_compressed_header(
+                    &mut compressed.as_mut_slice()[..COMPRESSED_HEADER_SIZE],
+                    compressed_len,
+                    self.compressed_seq,
+                    sub_plain_len,
+                );
+                self.compressed_seq = self.compressed_seq.wrapping_add(1);
+                self.write_completed(&[], compressed.as_slice()).await?;
+            } else {
+                let mut header = [0u8; COMPRESSED_HEADER_SIZE];
+                write_compressed_header(&mut header, sub_plain_len, self.compressed_seq, 0);
+                self.compressed_seq = self.compressed_seq.wrapping_add(1);
+                self.write_completed_pieces(&header, sub_pieces, sub_plain_len)
                     .await?;
             }
         }
@@ -636,14 +734,14 @@ impl<'a> ClassicFrameCursor<'a> {
         }
     }
 
-    fn next_outer_frame(&mut self) -> Option<([FramePiece<'a>; 4], usize, usize)> {
+    fn next_outer_frame(&mut self, mut budget: usize) -> Option<([FramePiece<'a>; 4], usize, usize)> {
+        debug_assert!(budget > 0 && budget <= U24_MAX);
         if self.done {
             return None;
         }
         let mut pieces = [FramePiece::Payload(&[]); 4];
         let mut count = 0usize;
         let mut total = 0usize;
-        let mut budget = U24_MAX;
         while budget > 0 && !self.done {
             if self.header_pos < PACKET_HEADER_SIZE {
                 let available = PACKET_HEADER_SIZE - self.header_pos;
@@ -682,28 +780,35 @@ impl<'a> ClassicFrameCursor<'a> {
     }
 }
 
+fn write_compressed_header(
+    header: &mut [u8],
+    wire_len: usize,
+    compressed_seq: u8,
+    uncompressed_len: usize,
+) {
+    LittleEndian::write_u24(&mut header[..3], wire_len as u32);
+    header[3] = compressed_seq;
+    LittleEndian::write_u24(&mut header[4..COMPRESSED_HEADER_SIZE], uncompressed_len as u32);
+}
+
 fn encode_compressed_pieces(
     compression: CompressionAlgorithm,
     zstd_level: i32,
     admission: Option<crate::CommandAllocationAdmission>,
     pieces: &[FramePiece<'_>],
 ) -> io::Result<PacketBuilder> {
+    let mut builder = PacketBuilder::with_admission(admission);
+    builder.write_all(&[0u8; COMPRESSED_HEADER_SIZE])?;
     match compression {
         CompressionAlgorithm::Zlib => {
-            let mut encoder = ZlibEncoder::new(
-                PacketBuilder::with_admission(admission),
-                Compression::default(),
-            );
+            let mut encoder = ZlibEncoder::new(builder, Compression::default());
             for piece in pieces {
                 encoder.write_all(piece.as_slice())?;
             }
             encoder.finish()
         }
         CompressionAlgorithm::Zstd => {
-            let mut encoder = zstd::stream::write::Encoder::new(
-                PacketBuilder::with_admission(admission),
-                zstd_level,
-            )?;
+            let mut encoder = zstd::stream::write::Encoder::new(builder, zstd_level)?;
             for piece in pieces {
                 encoder.write_all(piece.as_slice())?;
             }
